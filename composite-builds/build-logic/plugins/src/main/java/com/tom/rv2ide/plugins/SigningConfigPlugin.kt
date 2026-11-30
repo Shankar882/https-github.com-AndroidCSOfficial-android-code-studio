@@ -68,7 +68,7 @@ class SigningConfigPlugin : Plugin<Project> {
     val envKeyPassword = System.getenv("SIGNING_KEY_PASSWORD")
     val envKeyAlias = System.getenv("SIGNING_KEY_ALIAS") ?: "AndroidCS"
 
-    if (envStorePassword != null && envKeyPassword != null) {
+    if (!envStorePassword.isNullOrBlank() && !envKeyPassword.isNullOrBlank()) {
       return SigningConfig(
           storeFile = envStoreFile,
           storePassword = envStorePassword,
@@ -82,7 +82,7 @@ class SigningConfigPlugin : Plugin<Project> {
     val gradleKeyPassword = findProperty("signingKeyPassword") as? String
     val gradleKeyAlias = findProperty("signingKeyAlias") as? String ?: "AndroidCS"
 
-    if (gradleStorePassword != null && gradleKeyPassword != null) {
+    if (!gradleStorePassword.isNullOrBlank() && !gradleKeyPassword.isNullOrBlank()) {
       return SigningConfig(
           storeFile = gradleStoreFile,
           storePassword = gradleStorePassword,

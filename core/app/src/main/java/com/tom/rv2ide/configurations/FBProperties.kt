@@ -23,5 +23,9 @@ import com.tom.rv2ide.projects.internal.ProjectManagerImpl
  */
 
 object FBProperties {
-    val userProject: String = ProjectManagerImpl.getInstance().projectDir.absolutePath.toString()
+    val userProject: String
+        get() = ProjectManagerImpl.getInstance().projectDir.absolutePath
+
+    val userProjectOrNull: String?
+        get() = runCatching { ProjectManagerImpl.getInstance().projectDir.absolutePath }.getOrNull()
 }

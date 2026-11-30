@@ -14,10 +14,10 @@ fun Project.loadSigningProperties(): SigningConfig? {
         localFile.inputStream().use { load(it) }
     }
 
-    val storeFile = props.getProperty("signing.storeFile") ?: return null
-    val storePassword = props.getProperty("signing.storePassword") ?: return null
-    val keyAlias = props.getProperty("signing.keyAlias") ?: return null
-    val keyPassword = props.getProperty("signing.keyPassword") ?: return null
+    val storeFile = props.getProperty("signing.storeFile")?.takeIf { it.isNotBlank() } ?: return null
+    val storePassword = props.getProperty("signing.storePassword")?.takeIf { it.isNotBlank() } ?: return null
+    val keyAlias = props.getProperty("signing.keyAlias")?.takeIf { it.isNotBlank() } ?: return null
+    val keyPassword = props.getProperty("signing.keyPassword")?.takeIf { it.isNotBlank() } ?: return null
 
     return SigningConfig(storeFile, storePassword, keyAlias, keyPassword)
 }

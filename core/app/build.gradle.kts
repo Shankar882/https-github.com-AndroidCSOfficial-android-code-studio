@@ -20,6 +20,7 @@
 import com.tom.rv2ide.build.config.BuildConfig
 import com.tom.rv2ide.desugaring.utils.JavaIOReplacements.applyJavaIOReplacements
 import com.tom.rv2ide.plugins.AndroidIDEAssetsPlugin
+import java.security.KeyStore
 import java.util.Properties
 
 plugins {
@@ -74,19 +75,62 @@ android {
   experimentalProperties["android.experimental.enableGlobalSynthetics"] = true
   
 
-  signingConfigs {
-      create("custom") {
-          val keyStorePath = "${rootProject.projectDir}/signing/signing-key.jks"
-          val keyStoreFile = file(keyStorePath)
-          
-          val signing_storePassword = System.getProperty("SIGNING_STORE_PASSWORD") ?: ""
-          val signing_keyPassword = System.getProperty("SIGNING_KEY_PASSWORD") ?: ""
-                    
-          storeFile = keyStoreFile
-          storePassword = signing_storePassword
-          keyAlias = "androidcs"
-          keyPassword = signing_keyPassword
+  val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+      file.inputStream().use { load(it) }
+    }
+  }
+  val signingStorePassword =
+      System.getProperty("SIGNING_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+          ?: System.getenv("SIGNING_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+          ?: localProps.getProperty("signing.storePassword")?.takeIf { it.isNotBlank() }
+  val signingKeyPassword =
+      System.getProperty("SIGNING_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+          ?: System.getenv("SIGNING_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+          ?: localProps.getProperty("signing.keyPassword")?.takeIf { it.isNotBlank() }
+  val customKeyStoreFile =
+      localProps.getProperty("signing.storeFile")
+          ?.takeIf { it.isNotBlank() }
+          ?.let { rootProject.file(it) }
+          ?: rootProject.file("signing/signing-key.jks")
+  val customKeyAlias =
+      localProps.getProperty("signing.keyAlias")?.takeIf { it.isNotBlank() } ?: "androidcs"
+  val hasCustomSigning =
+      if (customKeyStoreFile.exists() &&
+          !signingStorePassword.isNullOrBlank() &&
+          !signingKeyPassword.isNullOrBlank()
+      ) {
+        try {
+          val ks = KeyStore.getInstance(customKeyStoreFile, signingStorePassword.toCharArray())
+          val key = ks.getKey(customKeyAlias, signingKeyPassword.toCharArray())
+          if (key == null) {
+            logger.warn(
+                "Key alias '$customKeyAlias' not found in ${customKeyStoreFile.name}; falling back to debug signing."
+            )
+            false
+          } else {
+            true
+          }
+        } catch (e: Exception) {
+          logger.warn(
+              "Custom keystore ${customKeyStoreFile.name} rejected configured password (${e.message}); falling back to debug signing."
+          )
+          false
+        }
+      } else {
+        false
       }
+
+  signingConfigs {
+    if (hasCustomSigning) {
+      create("custom") {
+        storeFile = customKeyStoreFile
+        storePassword = signingStorePassword
+        keyAlias = customKeyAlias
+        keyPassword = signingKeyPassword
+      }
+    }
   }
 
   androidResources { generateLocaleConfig = true }
@@ -96,14 +140,18 @@ android {
     dataBinding = true
   }
 
+  val resolvedSigning =
+      if (hasCustomSigning) signingConfigs.getByName("custom")
+      else signingConfigs.getByName("debug")
+
   buildTypes {
     debug {
-      signingConfig = signingConfigs.getByName("custom")
+      signingConfig = resolvedSigning
     }
 
     release {
       isShrinkResources = false
-      signingConfig = signingConfigs.getByName("custom")
+      signingConfig = resolvedSigning
     }
   }
   

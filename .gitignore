@@ -6,6 +6,13 @@ autopush.sh
 /server
 local.properties
 
+# personal ideas
+current-idea.md
+
+#
+information/
+.gitignore
+
 # Crowdin
 crowdin.properties
 .idea/crowdin_settings.xml

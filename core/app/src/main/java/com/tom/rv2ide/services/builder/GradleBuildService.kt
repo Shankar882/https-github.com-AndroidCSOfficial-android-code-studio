@@ -119,6 +119,9 @@ class GradleBuildService :
       val gradlew = File(projectRoot, "gradlew")
       val gradleWrapperJar = File(projectRoot, "gradle/wrapper/gradle-wrapper.jar")
       val gradleWrapperProps = File(projectRoot, "gradle/wrapper/gradle-wrapper.properties")
+      if (gradlew.exists() && !gradlew.canExecute()) {
+        gradlew.setExecutable(true, false)
+      }
       return gradlew.exists() && gradleWrapperJar.exists() && gradleWrapperProps.exists()
     }
 
@@ -326,6 +329,9 @@ class GradleBuildService :
 
   override fun onServerExited(exitCode: Int) {
     log.warn("Tooling API process terminated with exit code: {}", exitCode)
+    isToolingServerStarted = false
+    isBuildInProgress = false
+    server = null
     stopForeground(STOP_FOREGROUND_REMOVE)
   }
 
@@ -387,6 +393,10 @@ class GradleBuildService :
     }
 
     // Override AAPT2 binary
+    if (!Environment.AAPT2.exists() || !Environment.AAPT2.canExecute()) {
+      log.warn("AAPT2 binary unavailable at {}", Environment.AAPT2.absolutePath)
+      logOutput("Warning: AAPT2 binary missing or not executable at ${Environment.AAPT2.absolutePath}")
+    }
     extraArgs.add("-Pandroid.aapt2FromMavenOverride=" + Environment.AAPT2.absolutePath)
     extraArgs.add("-P${PROPERTY_LOGSENDER_ENABLED}=${DevOpsPreferences.logsenderEnabled}")
 
@@ -452,6 +462,10 @@ class GradleBuildService :
       val projectDir = ProjectManagerImpl.getInstance().projectDir
       val files = ZipUtils.unzipFile(extracted, projectDir)
       if (files != null && files.isNotEmpty()) {
+        val gradlew = File(projectDir, "gradlew")
+        if (gradlew.exists()) {
+          gradlew.setExecutable(true, false)
+        }
         return GradleWrapperCheckResult(true)
       }
     } catch (e: IOException) {
@@ -499,7 +513,10 @@ class GradleBuildService :
 
   private fun <T> performBuildTasks(future: CompletableFuture<T>): CompletableFuture<T> {
     return CompletableFuture.runAsync(this::onPrepareBuildRequest)
-        .handleAsync { _, _ ->
+        .handleAsync { _, prepError ->
+          if (prepError != null) {
+            throw CompletionException(prepError)
+          }
           try {
             return@handleAsync future.get()
           } catch (e: Throwable) {
@@ -528,6 +545,7 @@ class GradleBuildService :
 
   private fun ensureTmpdir() {
     Environment.mkdirIfNotExits(Environment.TMP_DIR)
+    Environment.mkdirIfNotExits(Environment.GRADLE_USER_HOME)
   }
 
   private fun logBuildInProgress() {

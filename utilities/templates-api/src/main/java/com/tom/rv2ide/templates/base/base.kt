@@ -72,8 +72,15 @@ internal fun getLastSaveLocation(context: Context?): String {
       val props = java.util.Properties()
       acsideFile.inputStream().use { props.load(it) }
       val savedLocation = props.getProperty(ACSIDE_KEY_LAST_SAVE_LOCATION)
-      if (savedLocation != null && File(savedLocation).exists()) {
-        return savedLocation
+      if (savedLocation != null) {
+        if (Environment.isLegacyProjectsPath(savedLocation)) {
+          val migrated = Environment.PROJECTS_DIR.absolutePath
+          saveLastSaveLocation(context, migrated)
+          return migrated
+        }
+        if (File(savedLocation).exists()) {
+          return savedLocation
+        }
       }
     } catch (e: Exception) {
       e.printStackTrace()

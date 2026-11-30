@@ -23,6 +23,7 @@ import com.google.android.material.tabs.TabLayout
 import com.tom.rv2ide.R
 import com.tom.rv2ide.fragments.terminal.*
 import com.termux.app.TermuxService
+import com.termux.shared.interact.ShareUtils
 import com.termux.shared.logger.Logger
 import com.termux.terminal.TerminalEmulator
 import com.termux.terminal.TerminalSession
@@ -71,18 +72,19 @@ class TerminalFragment : Fragment() {
         override fun onScale(scale: Float) = scale.coerceIn(0.5f, 2.0f)
         override fun onSingleTapUp(e: MotionEvent?) {
             if (sessionManager.currentSession != null) {
+                terminalView?.requestFocus()
                 (requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
                     .showSoftInput(terminalView, InputMethodManager.SHOW_IMPLICIT)
             }
         }
         override fun shouldBackButtonBeMappedToEscape() = false
-        override fun shouldEnforceCharBasedInput() = true
+        override fun shouldEnforceCharBasedInput() = false
         override fun shouldUseCtrlSpaceWorkaround() = false
         override fun isTerminalViewSelected() = true
         override fun copyModeChanged(copyMode: Boolean) {}
         override fun onKeyDown(keyCode: Int, e: KeyEvent?, session: TerminalSession?) = false
         override fun onKeyUp(keyCode: Int, e: KeyEvent?) = false
-        override fun onLongPress(event: MotionEvent?) = true
+        override fun onLongPress(event: MotionEvent?) = false
         override fun readControlKey() = extraKeysHandler.isCtrlPressed()
         override fun readAltKey() = extraKeysHandler.isAltPressed()
         override fun readShiftKey() = false
@@ -115,8 +117,21 @@ class TerminalFragment : Fragment() {
             sessionManager.onSessionFinished(finishedSession, termuxService)
         }
         
-        override fun onCopyTextToClipboard(session: TerminalSession, text: String) {}
-        override fun onPasteTextFromClipboard(session: TerminalSession?) {}
+        override fun onCopyTextToClipboard(session: TerminalSession, text: String) {
+            val ctx = context ?: return
+            if (text.isNotEmpty()) {
+                ShareUtils.copyTextToClipboard(ctx, text)
+            }
+        }
+
+        override fun onPasteTextFromClipboard(session: TerminalSession?) {
+            val ctx = context ?: return
+            val emulator = terminalView?.mEmulator ?: return
+            val text = ShareUtils.getTextStringFromClipboardIfSet(ctx, true)
+            if (!text.isNullOrEmpty()) {
+                emulator.paste(text)
+            }
+        }
         override fun onBell(session: TerminalSession) {}
         override fun onColorsChanged(session: TerminalSession) {}
         override fun onTerminalCursorStateChange(state: Boolean) {}

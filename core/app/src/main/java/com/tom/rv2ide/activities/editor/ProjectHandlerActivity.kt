@@ -671,11 +671,23 @@ fun initializeProject(buildVariants: Map<String, String>) {
 
       val msg =
           when (failure) {
-            PROJECT_DIRECTORY_INACCESSIBLE -> string.msg_project_dir_inaccessible
-            PROJECT_NOT_DIRECTORY -> string.msg_file_is_not_dir
-            PROJECT_NOT_FOUND -> string.msg_project_dir_doesnt_exist
+            PROJECT_DIRECTORY_INACCESSIBLE -> getString(string.msg_project_dir_inaccessible)
+            PROJECT_NOT_DIRECTORY -> getString(string.msg_file_is_not_dir)
+            PROJECT_NOT_FOUND -> getString(string.msg_project_dir_doesnt_exist)
+            TaskExecutionResult.Failure.BUILD_FAILED -> "Gradle configuration/build failed"
+            TaskExecutionResult.Failure.UNSUPPORTED_GRADLE_VERSION ->
+                "Unsupported Gradle version"
+            TaskExecutionResult.Failure.UNSUPPORTED_CONFIGURATION ->
+                "Unsupported Gradle configuration"
+            TaskExecutionResult.Failure.UNSUPPORTED_BUILD_ARGUMENT ->
+                "Unsupported build argument"
+            TaskExecutionResult.Failure.CONNECTION_ERROR ->
+                "Could not connect to Gradle daemon"
+            TaskExecutionResult.Failure.CONNECTION_CLOSED ->
+                "Gradle tooling connection closed"
+            TaskExecutionResult.Failure.BUILD_CANCELLED -> "Initialization cancelled"
             else -> null
-          }?.let { "$initFailed: ${getString(it)}" }
+          }?.let { "$initFailed: $it" }
 
       flashError(msg ?: initFailed)
 

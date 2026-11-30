@@ -50,6 +50,7 @@ import com.termux.shared.activity.ActivityUtils;
 import com.termux.shared.android.PermissionUtils;
 import com.termux.shared.data.DataUtils;
 import com.termux.shared.data.IntentUtils;
+import com.termux.shared.interact.ShareUtils;
 import com.termux.shared.logger.Logger;
 import com.termux.shared.termux.TermuxConstants;
 import com.termux.shared.termux.TermuxUtils;
@@ -98,6 +99,15 @@ public class TerminalFragment extends Fragment implements ServiceConnection {
     protected TermuxSessionsListViewController mTermuxSessionListViewController;
     protected Toast mLastToast;
     protected boolean mIsVisible;
+
+    protected void pasteFromClipboard() {
+        Context ctx = getContext();
+        if (ctx == null || mTerminalView == null || mTerminalView.mEmulator == null) return;
+        String text = ShareUtils.getTextStringFromClipboardIfSet(ctx, true);
+        if (text != null && !text.isEmpty()) {
+            mTerminalView.mEmulator.paste(text);
+        }
+    }
     protected boolean mIsInvalidState;
     protected int mNavBarHeight;
     protected float mTerminalToolbarDefaultHeight;
@@ -1190,8 +1200,7 @@ public class TerminalFragment extends Fragment implements ServiceConnection {
 
         @Override
         public void onPasteTextFromClipboard(@Nullable TerminalSession session) {
-            // Simplified - skip clipboard paste for now
-            // This would require clipboard access in the fragment
+            mFragment.pasteFromClipboard();
         }
 
         @Override
@@ -1396,7 +1405,7 @@ public class TerminalFragment extends Fragment implements ServiceConnection {
             } else if ("DRAWER".equals(key)) {
                 // Simplified - no drawer in standalone mode
             } else if ("PASTE".equals(key)) {
-                // Simplified - skip paste for now
+                mFragment.pasteFromClipboard();
             } else if ("SCROLL".equals(key)) {
                 if (mFragment.mTerminalView != null && mFragment.mTerminalView.mEmulator != null) {
                     mFragment.mTerminalView.mEmulator.toggleAutoScrollDisabled();

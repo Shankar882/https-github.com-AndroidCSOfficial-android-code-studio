@@ -31,8 +31,10 @@ import android.view.autofill.AutofillValue;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.TextAttribute;
 import android.widget.Scroller;
 
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 
@@ -300,101 +302,178 @@ public final class TerminalView extends View {
         // keyboard on Android TV (see https://github.com/termux/termux-app/issues/221).
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN;
 
-        return new BaseInputConnection(this, true) {
+        return Build.VERSION.SDK_INT >= 34
+            ? new Api34TerminalInputConnection()
+            : new TerminalInputConnection();
+    }
 
-            @Override
-            public boolean finishComposingText() {
-                if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) mClient.logInfo(LOG_TAG, "IME: finishComposingText()");
-                super.finishComposingText();
-
-                sendTextToTerminal(getEditable());
-                getEditable().clear();
+    /**
+     * Detect multi-line, tab, or control-sequence commits coming from keyboard clipboard
+     * paste while letting single "\n" Enter key presses and normal word commits pass through.
+     */
+    static boolean shouldPasteCommittedText(@Nullable CharSequence text) {
+        if (text == null || text.length() <= 1) {
+            return false;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '\n' || c == '\r' || c == '\t' || c == '\u001B' || (c >= 0x80 && c <= 0x9F)) {
                 return true;
             }
+        }
+        return false;
+    }
 
-            @Override
-            public boolean commitText(CharSequence text, int newCursorPosition) {
-                if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) {
-                    mClient.logInfo(LOG_TAG, "IME: commitText(\"" + text + "\", " + newCursorPosition + ")");
+    private boolean handlePasteMenuAction(int id) {
+        if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+            if (mTermSession != null) {
+                mTermSession.onPasteTextFromClipboard();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private class TerminalInputConnection extends BaseInputConnection {
+
+        TerminalInputConnection() {
+            super(TerminalView.this, true);
+        }
+
+        @Override
+        public boolean finishComposingText() {
+            if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) mClient.logInfo(LOG_TAG, "IME: finishComposingText()");
+            super.finishComposingText();
+
+            sendTextToTerminal(getEditable());
+            getEditable().clear();
+            return true;
+        }
+
+        @Override
+        public boolean commitText(CharSequence text, int newCursorPosition) {
+            if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) {
+                mClient.logInfo(LOG_TAG, "IME: commitText(\"" + text + "\", " + newCursorPosition + ")");
+            }
+            super.commitText(text, newCursorPosition);
+
+            if (mEmulator == null) return true;
+
+            Editable content = getEditable();
+            sendTextToTerminal(content);
+            content.clear();
+            return true;
+        }
+
+        @Override
+        public boolean performContextMenuAction(int id) {
+            if (handlePasteMenuAction(id)) {
+                return true;
+            }
+            return super.performContextMenuAction(id);
+        }
+
+        @Override
+        public boolean deleteSurroundingText(int leftLength, int rightLength) {
+            if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) {
+                mClient.logInfo(LOG_TAG, "IME: deleteSurroundingText(" + leftLength + ", " + rightLength + ")");
+            }
+            // The stock Samsung keyboard with 'Auto check spelling' enabled sends leftLength > 1.
+            KeyEvent deleteKey = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL);
+            for (int i = 0; i < leftLength; i++) sendKeyEvent(deleteKey);
+            return super.deleteSurroundingText(leftLength, rightLength);
+        }
+
+        void sendTextToTerminal(CharSequence text) {
+            stopTextSelectionMode();
+            if (mEmulator != null && shouldPasteCommittedText(text)) {
+                mEmulator.paste(text.toString());
+                return;
+            }
+            final int textLengthInChars = text.length();
+            for (int i = 0; i < textLengthInChars; i++) {
+                char firstChar = text.charAt(i);
+                int codePoint;
+                if (Character.isHighSurrogate(firstChar)) {
+                    if (++i < textLengthInChars) {
+                        codePoint = Character.toCodePoint(firstChar, text.charAt(i));
+                    } else {
+                        // At end of string, with no low surrogate following the high:
+                        codePoint = TerminalEmulator.UNICODE_REPLACEMENT_CHAR;
+                    }
+                } else {
+                    codePoint = firstChar;
                 }
-                super.commitText(text, newCursorPosition);
 
-                if (mEmulator == null) return true;
+                // Check onKeyDown() for details.
+                if (mClient.readShiftKey())
+                    codePoint = Character.toUpperCase(codePoint);
 
-                Editable content = getEditable();
+                boolean ctrlHeld = false;
+                if (codePoint <= 31 && codePoint != 27) {
+                    if (codePoint == '\n') {
+                        // The AOSP keyboard and descendants seems to send \n as text when the enter key is pressed,
+                        // instead of a key event like most other keyboard apps. A terminal expects \r for the enter
+                        // key (although when icrnl is enabled this doesn't make a difference - run 'stty -icrnl' to
+                        // check the behaviour).
+                        codePoint = '\r';
+                    }
+
+                    // E.g. penti keyboard for ctrl input.
+                    ctrlHeld = true;
+                    switch (codePoint) {
+                        case 31:
+                            codePoint = '_';
+                            break;
+                        case 30:
+                            codePoint = '^';
+                            break;
+                        case 29:
+                            codePoint = ']';
+                            break;
+                        case 28:
+                            codePoint = '\\';
+                            break;
+                        default:
+                            codePoint += 96;
+                            break;
+                    }
+                }
+
+                inputCodePoint(KEY_EVENT_SOURCE_SOFT_KEYBOARD, codePoint, ctrlHeld, false);
+            }
+        }
+    }
+
+    /** Separate subclass avoids loading API 34 TextAttribute on older Android runtimes. */
+    @RequiresApi(api = 34)
+    private final class Api34TerminalInputConnection extends TerminalInputConnection {
+        @Override
+        public boolean replaceText(
+                int start,
+                int end,
+                @NonNull CharSequence text,
+                int newCursorPosition,
+                @Nullable TextAttribute textAttribute) {
+            if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) {
+                mClient.logInfo(LOG_TAG, "IME: replaceText(\"" + text + "\")");
+            }
+            if (mEmulator == null) {
+                return super.replaceText(start, end, text, newCursorPosition, textAttribute);
+            }
+
+            Editable content = getEditable();
+            if (start >= 0 && end >= start && end <= content.length()) {
+                super.replaceText(start, end, text, newCursorPosition, textAttribute);
                 sendTextToTerminal(content);
                 content.clear();
-                return true;
+            } else {
+                // TerminalView keeps an ephemeral Editable, so forward text directly if indices exceed it.
+                content.clear();
+                sendTextToTerminal(text);
             }
-
-            @Override
-            public boolean deleteSurroundingText(int leftLength, int rightLength) {
-                if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) {
-                    mClient.logInfo(LOG_TAG, "IME: deleteSurroundingText(" + leftLength + ", " + rightLength + ")");
-                }
-                // The stock Samsung keyboard with 'Auto check spelling' enabled sends leftLength > 1.
-                KeyEvent deleteKey = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL);
-                for (int i = 0; i < leftLength; i++) sendKeyEvent(deleteKey);
-                return super.deleteSurroundingText(leftLength, rightLength);
-            }
-
-            void sendTextToTerminal(CharSequence text) {
-                stopTextSelectionMode();
-                final int textLengthInChars = text.length();
-                for (int i = 0; i < textLengthInChars; i++) {
-                    char firstChar = text.charAt(i);
-                    int codePoint;
-                    if (Character.isHighSurrogate(firstChar)) {
-                        if (++i < textLengthInChars) {
-                            codePoint = Character.toCodePoint(firstChar, text.charAt(i));
-                        } else {
-                            // At end of string, with no low surrogate following the high:
-                            codePoint = TerminalEmulator.UNICODE_REPLACEMENT_CHAR;
-                        }
-                    } else {
-                        codePoint = firstChar;
-                    }
-
-                    // Check onKeyDown() for details.
-                    if (mClient.readShiftKey())
-                        codePoint = Character.toUpperCase(codePoint);
-
-                    boolean ctrlHeld = false;
-                    if (codePoint <= 31 && codePoint != 27) {
-                        if (codePoint == '\n') {
-                            // The AOSP keyboard and descendants seems to send \n as text when the enter key is pressed,
-                            // instead of a key event like most other keyboard apps. A terminal expects \r for the enter
-                            // key (although when icrnl is enabled this doesn't make a difference - run 'stty -icrnl' to
-                            // check the behaviour).
-                            codePoint = '\r';
-                        }
-
-                        // E.g. penti keyboard for ctrl input.
-                        ctrlHeld = true;
-                        switch (codePoint) {
-                            case 31:
-                                codePoint = '_';
-                                break;
-                            case 30:
-                                codePoint = '^';
-                                break;
-                            case 29:
-                                codePoint = ']';
-                                break;
-                            case 28:
-                                codePoint = '\\';
-                                break;
-                            default:
-                                codePoint += 96;
-                                break;
-                        }
-                    }
-
-                    inputCodePoint(KEY_EVENT_SOURCE_SOFT_KEYBOARD, codePoint, ctrlHeld, false);
-                }
-            }
-
-        };
+            return true;
+        }
     }
 
     @Override
@@ -740,8 +819,20 @@ public final class TerminalView extends View {
             return true;
         } else if (event.isSystem() && (!mClient.shouldBackButtonBeMappedToEscape() || keyCode != KeyEvent.KEYCODE_BACK)) {
             return super.onKeyDown(keyCode, event);
+        } else if (keyCode == KeyEvent.KEYCODE_PASTE) {
+            if (mTermSession != null) {
+                mTermSession.onPasteTextFromClipboard();
+                return true;
+            }
         } else if (event.getAction() == KeyEvent.ACTION_MULTIPLE && keyCode == KeyEvent.KEYCODE_UNKNOWN) {
-            mTermSession.write(event.getCharacters());
+            String chars = event.getCharacters();
+            if (chars != null) {
+                if (shouldPasteCommittedText(chars)) {
+                    mEmulator.paste(chars);
+                } else {
+                    mTermSession.write(chars);
+                }
+            }
             return true;
         }
 

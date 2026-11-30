@@ -44,8 +44,10 @@ import com.tom.rv2ide.models.ExtensionFilter
 import com.tom.rv2ide.models.FileFilter
 import com.tom.rv2ide.models.FileItem
 import com.tom.rv2ide.models.FilterPreferences
-import com.tom.rv2ide.utils.PathPreferences
+import com.tom.rv2ide.utils.Environment as IdeEnvironment
+import com.tom.rv2ide.utils.FileBrowserNavigationHelper
 import com.tom.rv2ide.utils.FileIconManager
+import com.tom.rv2ide.utils.PathPreferences
 import java.io.File
 import com.google.android.material.button.MaterialButton
 
@@ -59,10 +61,13 @@ class FileBrowserFragment : Fragment() {
     private val binding get() = _binding!!
     private lateinit var fileAdapter: FileAdapter
 
-    private val rootPath: String by lazy { 
-        arguments?.getString(ARG_ROOT_PATH) ?: Environment.getExternalStorageDirectory().path 
+    private val rootPath: String by lazy {
+        FileBrowserNavigationHelper.normalizePath(
+            arguments?.getString(ARG_ROOT_PATH) ?: FileBrowserNavigationHelper.defaultStartPath()
+        )
     }
     private var currentPath: String = ""
+    private var restrictedMessage: String? = null
 
     private val filterPrefs = FilterPreferences()
     private var allFileItems: List<FileItem> = emptyList()
@@ -73,21 +78,15 @@ class FileBrowserFragment : Fragment() {
             val activity = requireActivity()
             val searchItem = activity.findViewById<View>(R.id.action_search)
             if (searchItem != null && searchItem.isShown) {
-                // SearchView is handling the back press, let it collapse
                 isEnabled = false
                 activity.onBackPressedDispatcher.onBackPressed()
                 isEnabled = true
                 return
             }
-            
-            if (currentPath != rootPath) {
-                val parent = File(currentPath).parent
-                if (parent != null) {
-                    listFiles(parent)
-                } else {
-                    isEnabled = false
-                    requireActivity().onBackPressedDispatcher.onBackPressed()
-                }
+
+            val parent = FileBrowserNavigationHelper.parentPath(currentPath)
+            if (parent != null) {
+                listFiles(parent)
             } else {
                 isEnabled = false
                 requireActivity().onBackPressedDispatcher.onBackPressed()
@@ -97,7 +96,10 @@ class FileBrowserFragment : Fragment() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        currentPath = PathPreferences.getMainPath(requireContext(), rootPath)
+        currentPath = FileBrowserNavigationHelper.resolveInitialPath(
+            PathPreferences.getMainPath(requireContext(), rootPath),
+            rootPath
+        )
     }
 
     override fun onCreateView(
@@ -111,16 +113,25 @@ class FileBrowserFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
-        
+
         setupToolbar()
         setupRecyclerView()
         setupMenu()
         setupBackButton()
-        listFiles(currentPath)
-        
+
         binding.gotoMyProj.setOnClickListener {
-            listFiles(FBProperties.userProject)
+            listFiles(FBProperties.userProjectOrNull ?: IdeEnvironment.PROJECTS_DIR.absolutePath)
         }
+        binding.tvCurrentPath.setOnClickListener { showQuickJump() }
+        binding.btnEmptyGoUp.setOnClickListener {
+            FileBrowserNavigationHelper.parentPath(currentPath)?.let(::listFiles)
+        }
+        binding.btnEmptyAppHome.setOnClickListener {
+            IdeEnvironment.HOME?.absolutePath?.let(::listFiles)
+        }
+        binding.btnEmptyGoPath.setOnClickListener { showGoToPath() }
+
+        listFiles(currentPath)
     }
 
     private fun setupToolbar() {
@@ -174,18 +185,16 @@ class FileBrowserFragment : Fragment() {
             }
 
             override fun onMenuItemSelected(menuItem: MenuItem): Boolean {
-                // Handle home/up button (back arrow)
+                // Allow stepping up all the way to filesystem root "/"
                 if (menuItem.itemId == android.R.id.home) {
-                    if (currentPath != rootPath) {
-                        val parent = File(currentPath).parent
-                        if (parent != null) {
-                            listFiles(parent)
-                            return true
-                        }
+                    val parent = FileBrowserNavigationHelper.parentPath(currentPath)
+                    if (parent != null) {
+                        listFiles(parent)
+                        return true
                     }
                     return false
                 }
-                
+
                 return handleMenuItemSelected(menuItem)
             }
         }, viewLifecycleOwner, Lifecycle.State.RESUMED)
@@ -214,6 +223,14 @@ class FileBrowserFragment : Fragment() {
 
     private fun handleMenuItemSelected(item: MenuItem): Boolean {
         return when (item.itemId) {
+            R.id.action_quick_jump -> {
+                showQuickJump()
+                true
+            }
+            R.id.action_go_to_path -> {
+                showGoToPath()
+                true
+            }
             // File type filters
             R.id.filter_all -> {
                 filterPrefs.fileFilter = FileFilter.ALL
@@ -370,7 +387,24 @@ class FileBrowserFragment : Fragment() {
         fileAdapter.updateData(filteredList)
 
         if (filteredList.isEmpty()) {
-            Toast.makeText(requireContext(), "No files match the filters", Toast.LENGTH_SHORT).show()
+            binding.rvFiles.visibility = View.GONE
+            binding.emptyStateContainer.visibility = View.VISIBLE
+            binding.btnEmptyGoUp.visibility =
+                if (FileBrowserNavigationHelper.parentPath(currentPath) != null) View.VISIBLE else View.GONE
+            val restricted = restrictedMessage
+            if (restricted != null) {
+                binding.emptyStateTitle.text = "Protected Directory (No Root)"
+                binding.emptyStateMessage.text = restricted
+            } else if (allFileItems.isEmpty()) {
+                binding.emptyStateTitle.text = "Folder is Empty"
+                binding.emptyStateMessage.text = "No files or folders inside $currentPath."
+            } else {
+                binding.emptyStateTitle.text = "No Matching Files"
+                binding.emptyStateMessage.text = "Try clearing the search query or active filters."
+            }
+        } else {
+            binding.rvFiles.visibility = View.VISIBLE
+            binding.emptyStateContainer.visibility = View.GONE
         }
     }
 
@@ -517,13 +551,29 @@ class FileBrowserFragment : Fragment() {
         requireActivity().onBackPressedDispatcher.addCallback(viewLifecycleOwner, backPressedCallback)
     }
 
-    fun listFiles(path: String) {
+    private fun showQuickJump() {
+        FileBrowserNavigationHelper.showQuickJumpDialog(
+            requireContext(),
+            currentPath,
+            FBProperties.userProjectOrNull,
+            ::listFiles
+        )
+    }
+
+    private fun showGoToPath() {
+        FileBrowserNavigationHelper.showGoToPathDialog(requireContext(), currentPath, ::listFiles)
+    }
+
+    fun listFiles(rawPath: String) {
+        val path = FileBrowserNavigationHelper.normalizePath(rawPath)
         currentPath = path
         binding.tvCurrentPath.text = path
-        
+
         val goToMyProj: MaterialButton = binding.gotoMyProj
-        
-        if (currentPath != FBProperties.userProject) {
+        val targetProjectPath = FBProperties.userProjectOrNull ?: IdeEnvironment.PROJECTS_DIR.absolutePath
+        goToMyProj.text = if (FBProperties.userProjectOrNull != null) "Goto my project" else "ACS Projects"
+
+        if (currentPath != targetProjectPath) {
             if (goToMyProj.visibility != View.VISIBLE) {
                 goToMyProj.apply {
                     alpha = 0f
@@ -534,22 +584,17 @@ class FileBrowserFragment : Fragment() {
                         .start()
                 }
             }
-        } else {
-            if (goToMyProj.visibility == View.VISIBLE) {
-                goToMyProj.animate()
-                    .alpha(0f)
-                    .setDuration(200)
-                    .withEndAction {
-                        goToMyProj.visibility = View.GONE
-                    }
-                    .start()
-            }
+        } else if (goToMyProj.visibility == View.VISIBLE) {
+            goToMyProj.animate()
+                .alpha(0f)
+                .setDuration(200)
+                .withEndAction { goToMyProj.visibility = View.GONE }
+                .start()
         }
-        // Save the current path
+
         PathPreferences.saveMainPath(requireContext(), path)
 
-        // Update navigation icon and handle clicks
-        if (path == rootPath) {
+        if (path == "/") {
             (requireActivity() as? androidx.appcompat.app.AppCompatActivity)?.supportActionBar?.setDisplayHomeAsUpEnabled(false)
         } else {
             (requireActivity() as? androidx.appcompat.app.AppCompatActivity)?.supportActionBar?.apply {
@@ -558,17 +603,20 @@ class FileBrowserFragment : Fragment() {
             }
         }
 
-        val file = File(path)
-        val filesAndFolders = file.listFiles()
-
-        if (filesAndFolders == null) {
-            Toast.makeText(requireContext(), "Cannot access this folder", Toast.LENGTH_SHORT).show()
-            return
+        when (val result = FileBrowserNavigationHelper.readDirectory(path)) {
+            is FileBrowserNavigationHelper.DirectoryListing.Accessible -> {
+                restrictedMessage = null
+                allFileItems = result.items
+            }
+            is FileBrowserNavigationHelper.DirectoryListing.EmptyReadable -> {
+                restrictedMessage = null
+                allFileItems = emptyList()
+            }
+            is FileBrowserNavigationHelper.DirectoryListing.RestrictedWithoutRoot -> {
+                restrictedMessage = result.message
+                allFileItems = emptyList()
+            }
         }
-
-        allFileItems = filesAndFolders
-            .map { FileItem(it.name, it.path, it.isDirectory) }
-            .sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
 
         applyFilters()
         binding.rvFiles.scrollToPosition(0)

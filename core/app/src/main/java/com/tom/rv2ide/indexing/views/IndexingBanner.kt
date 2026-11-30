@@ -19,12 +19,18 @@ package com.tom.rv2ide.indexing.views
 
 import android.animation.ObjectAnimator
 import android.app.Activity
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
 import android.view.LayoutInflater
+import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.annotation.DrawableRes
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.fragment.app.Fragment
+import com.tom.rv2ide.R
 import com.tom.rv2ide.databinding.LayoutIndexingBannerBinding
 
 /*
@@ -40,102 +46,107 @@ class IndexingBanner private constructor(
 
   private var binding: LayoutIndexingBannerBinding? = null
   private var isShowing = false
+  private var onDismissListener: (() -> Unit)? = null
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private val activeAnimators = mutableListOf<ObjectAnimator>()
+  private var pendingHideRunnable: Runnable? = null
 
   // Backward compatibility: Constructor for existing usage
   constructor(activity: Activity) : this(activity, null, null, null)
 
+  fun setOnDismissListener(listener: (() -> Unit)?) {
+    onDismissListener = listener
+  }
+
   /**
-   * Show the indexing banner with slide-down animation
+   * Show the indexing banner cleanly below the editor toolbar so toolbar actions stay clickable.
    * @param autoHideAfterMillis Optional duration in milliseconds after which banner will auto-hide. Pass null to disable auto-hide.
    */
   fun show(autoHideAfterMillis: Long? = null) {
-    if (isShowing) return
+    if (activity.isFinishing || activity.isDestroyed) return
 
-    val rootView = activity.findViewById<ViewGroup>(android.R.id.content)
+    // Cancel any in-flight hide animation before deciding whether we are already visible
+    cancelAnimations()
+    if (isShowing && binding != null) {
+      scheduleAutoHide(autoHideAfterMillis)
+      return
+    }
 
-    // Inflate layout with data binding
-    binding = LayoutIndexingBannerBinding.inflate(LayoutInflater.from(activity)).apply {
+    val rootView = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
+    removeFromParent(binding?.root)
+
+    val newBinding = LayoutIndexingBannerBinding.inflate(LayoutInflater.from(activity)).apply {
       title = initialTitle ?: "Indexing project..."
       message = initialMessage ?: "Preparing..."
-      
-      // Set icon manually
+
       this@IndexingBanner.iconResId?.let {
         iconImageView.setImageResource(it)
-        iconImageView.visibility = android.view.View.VISIBLE
+        iconImageView.visibility = View.VISIBLE
       } ?: run {
-        iconImageView.visibility = android.view.View.GONE
+        iconImageView.visibility = View.GONE
+      }
+
+      // Allow dismissing immediately by tapping the banner
+      bannerContainer.setOnClickListener {
+        hide()
+        onDismissListener?.invoke()
       }
     }
+    binding = newBinding
 
-    // Add to root view with proper layout params
-    val layoutParams = ViewGroup.LayoutParams(
+    val sideMargin = dpToPx(16)
+    val layoutParams = FrameLayout.LayoutParams(
       ViewGroup.LayoutParams.MATCH_PARENT,
-      ViewGroup.LayoutParams.WRAP_CONTENT
-    )
-    rootView.addView(binding?.root, 0, layoutParams)
-    
-    // Get status bar height and apply padding after view is added
-    binding?.bannerContainer?.post {
-      ViewCompat.getRootWindowInsets(rootView)?.let { insets ->
-        val statusBarHeight = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
-        binding?.bannerContainer?.setPadding(
-          binding?.bannerContainer?.paddingLeft ?: 0,
-          (binding?.bannerContainer?.paddingTop ?: 0) + statusBarHeight,
-          binding?.bannerContainer?.paddingRight ?: 0,
-          binding?.bannerContainer?.paddingBottom ?: 0
-        )
-      }
+      ViewGroup.LayoutParams.WRAP_CONTENT,
+      Gravity.TOP
+    ).apply {
+      marginStart = sideMargin
+      marginEnd = sideMargin
+      topMargin = computeSafeTopMargin(rootView)
     }
-
-    // Dynamic Island style animation - elastic drop down
-    binding?.bannerContainer?.apply {
-      // Start from collapsed (scaled down)
-      scaleY = 0f
-      scaleX = 0.95f
-      alpha = 0f
-      translationY = -100f
-      pivotY = 0f
-      pivotX = width / 2f
-      
-      post {
-        // Animate scale Y (drop down effect)
-        ObjectAnimator.ofFloat(this, "scaleY", 0f, 1.1f, 0.95f, 1f).apply {
-          duration = 300
-          interpolator = android.view.animation.OvershootInterpolator(1.2f)
-          start()
-        }
-        
-        // Animate scale X (slight width bounce)
-        ObjectAnimator.ofFloat(this, "scaleX", 0.95f, 1.02f, 1f).apply {
-          duration = 200
-          interpolator = android.view.animation.DecelerateInterpolator()
-          start()
-        }
-        
-        // Animate translation (smooth drop)
-        ObjectAnimator.ofFloat(this, "translationY", -50f, 10f, 0f).apply {
-          duration = 250
-          interpolator = android.view.animation.OvershootInterpolator(0.8f)
-          start()
-        }
-        
-        // Animate alpha (fade in)
-        ObjectAnimator.ofFloat(this, "alpha", 0f, 1f).apply {
-          duration = 200
-          interpolator = android.view.animation.DecelerateInterpolator()
-          start()
-        }
-      }
-    }
+    rootView.addView(newBinding.root, layoutParams)
 
     isShowing = true
-    
-    // Auto-hide if duration specified
-    autoHideAfterMillis?.let { duration ->
-      binding?.root?.postDelayed({
-        hide()
-      }, duration)
+
+    val banner = newBinding.bannerContainer
+    banner.scaleY = 0f
+    banner.scaleX = 0.95f
+    banner.alpha = 0f
+    banner.translationY = -40f
+    banner.pivotY = 0f
+
+    banner.post {
+      if (binding !== newBinding || !isShowing) return@post
+
+      // Refresh top margin once layout bounds of editor_toolbar are guaranteed
+      (newBinding.root.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+        val updatedTop = computeSafeTopMargin(rootView)
+        if (lp.topMargin != updatedTop) {
+          lp.topMargin = updatedTop
+          newBinding.root.layoutParams = lp
+        }
+      }
+
+      banner.pivotX = banner.width / 2f
+      startAnimator(ObjectAnimator.ofFloat(banner, "scaleY", 0f, 1.05f, 1f).apply {
+        duration = 250
+        interpolator = android.view.animation.OvershootInterpolator(1.0f)
+      })
+      startAnimator(ObjectAnimator.ofFloat(banner, "scaleX", 0.95f, 1f).apply {
+        duration = 200
+        interpolator = android.view.animation.DecelerateInterpolator()
+      })
+      startAnimator(ObjectAnimator.ofFloat(banner, "translationY", -30f, 0f).apply {
+        duration = 220
+        interpolator = android.view.animation.DecelerateInterpolator()
+      })
+      startAnimator(ObjectAnimator.ofFloat(banner, "alpha", 0f, 1f).apply {
+        duration = 180
+        interpolator = android.view.animation.DecelerateInterpolator()
+      })
     }
+
+    scheduleAutoHide(autoHideAfterMillis)
   }
 
   /**
@@ -159,9 +170,9 @@ class IndexingBanner private constructor(
     binding?.iconImageView?.let { imageView ->
       if (iconResId != null && iconResId != 0) {
         imageView.setImageResource(iconResId)
-        imageView.visibility = android.view.View.VISIBLE
+        imageView.visibility = View.VISIBLE
       } else {
-        imageView.visibility = android.view.View.GONE
+        imageView.visibility = View.GONE
       }
     }
   }
@@ -170,48 +181,90 @@ class IndexingBanner private constructor(
    * Hide the banner with slide-up animation
    */
   fun hide() {
-    if (!isShowing || binding == null) return
+    val activeBinding = binding ?: run {
+      isShowing = false
+      return
+    }
+    if (!isShowing) return
 
-    val banner = binding?.bannerContainer ?: return
-    val rootView = activity.findViewById<ViewGroup>(android.R.id.content)
+    isShowing = false
+    cancelAnimations()
+
+    val banner = activeBinding.bannerContainer
+    val viewToRemove = activeBinding.root
+    // Detach reference immediately so a fast subsequent show() cannot collide with removal
+    binding = null
 
     banner.pivotY = 0f
     banner.pivotX = banner.width / 2f
-    
-    // Animate scale Y (collapse up)
-    ObjectAnimator.ofFloat(banner, "scaleY", 1f, 1.05f, 0f).apply {
-      duration = 200
-      interpolator = android.view.animation.AnticipateInterpolator(1.5f)
-      start()
-    }
-    
-    // Animate scale X (slight squeeze)
-    ObjectAnimator.ofFloat(banner, "scaleX", 1f, 0.98f, 0.95f).apply {
-      duration = 200
+
+    startAnimator(ObjectAnimator.ofFloat(banner, "scaleY", banner.scaleY, 0f).apply {
+      duration = 180
       interpolator = android.view.animation.AccelerateInterpolator()
-      start()
-    }
-    
-    // Animate translation (pull up)
-    ObjectAnimator.ofFloat(banner, "translationY", 0f, -20f, -60f).apply {
-      duration = 200
-      interpolator = android.view.animation.AccelerateInterpolator(1.2f)
-      start()
-    }
-    
-    // Animate alpha (fade out)
-    ObjectAnimator.ofFloat(banner, "alpha", 1f, 0.7f, 0f).apply {
-      duration = 200
+    })
+    startAnimator(ObjectAnimator.ofFloat(banner, "scaleX", banner.scaleX, 0.95f).apply {
+      duration = 180
       interpolator = android.view.animation.AccelerateInterpolator()
-      start()
-      
-      // Remove from view hierarchy after animation
-      banner.postDelayed({
-        rootView.removeView(binding?.root)
-        binding = null
-        isShowing = false
-      }, 500)
+    })
+    startAnimator(ObjectAnimator.ofFloat(banner, "translationY", banner.translationY, -40f).apply {
+      duration = 180
+      interpolator = android.view.animation.AccelerateInterpolator()
+    })
+    startAnimator(ObjectAnimator.ofFloat(banner, "alpha", banner.alpha, 0f).apply {
+      duration = 180
+      interpolator = android.view.animation.AccelerateInterpolator()
+    })
+
+    val hideTask = Runnable {
+      removeFromParent(viewToRemove)
+      pendingHideRunnable = null
     }
+    pendingHideRunnable = hideTask
+    mainHandler.postDelayed(hideTask, 190)
+  }
+
+  private fun computeSafeTopMargin(rootView: ViewGroup): Int {
+    val statusBarHeight = ViewCompat.getRootWindowInsets(rootView)
+      ?.getInsets(WindowInsetsCompat.Type.statusBars())?.top ?: 0
+    val toolbar = activity.findViewById<View>(R.id.editor_toolbar)
+    if (toolbar != null && toolbar.isShown && toolbar.height > 0) {
+      val toolbarLoc = IntArray(2)
+      val rootLoc = IntArray(2)
+      toolbar.getLocationInWindow(toolbarLoc)
+      rootView.getLocationInWindow(rootLoc)
+      val belowToolbar = (toolbarLoc[1] - rootLoc[1]) + toolbar.height + dpToPx(8)
+      if (belowToolbar > statusBarHeight) {
+        return belowToolbar
+      }
+    }
+    return statusBarHeight + dpToPx(8)
+  }
+
+  private fun scheduleAutoHide(autoHideAfterMillis: Long?) {
+    autoHideAfterMillis ?: return
+    val task = Runnable { hide() }
+    pendingHideRunnable = task
+    mainHandler.postDelayed(task, autoHideAfterMillis)
+  }
+
+  private fun startAnimator(animator: ObjectAnimator) {
+    activeAnimators.add(animator)
+    animator.start()
+  }
+
+  private fun cancelAnimations() {
+    pendingHideRunnable?.let { mainHandler.removeCallbacks(it) }
+    pendingHideRunnable = null
+    activeAnimators.forEach { it.cancel() }
+    activeAnimators.clear()
+  }
+
+  private fun removeFromParent(view: View?) {
+    (view?.parent as? ViewGroup)?.removeView(view)
+  }
+
+  private fun dpToPx(dp: Int): Int {
+    return (dp * activity.resources.displayMetrics.density).toInt()
   }
 
   /**

@@ -20,8 +20,12 @@ package com.tom.rv2ide.activities.IdeConfigurations.net
 /** * @author Mohammed-baqer-null @ https://github.com/Mohammed-baqer-null */
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 
 fun isOnline(context: Context): Boolean {
-  val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-  return cm.activeNetworkInfo?.isConnected == true
+  val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+      ?: return false
+  val network = cm.activeNetwork ?: return false
+  val capabilities = cm.getNetworkCapabilities(network) ?: return false
+  return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
 }

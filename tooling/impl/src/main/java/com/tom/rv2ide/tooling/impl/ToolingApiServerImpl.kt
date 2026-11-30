@@ -51,6 +51,7 @@ import com.tom.rv2ide.tooling.impl.sync.RootModelBuilder
 import com.tom.rv2ide.tooling.impl.sync.RootProjectModelBuilderParams
 import com.tom.rv2ide.utils.StopWatch
 import java.io.File
+import java.util.Properties
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.locks.ReentrantLock
@@ -137,8 +138,10 @@ internal class ToolingApiServerImpl(private val project: ProjectImpl) : ITooling
           return@runBuild InitializeResult(false, failureReason)
         }
 
-        // Ensure Gradle sees UTF-8/locale early via project gradle.properties
+        Main.activeProjectDir = projectDirectory
+        // Ensure Gradle sees UTF-8/locale and valid Android SDK early via project properties
         ensureProjectGradleProperties(projectDirectory)
+        ensureProjectLocalProperties(projectDirectory)
 
         val stopWatch = StopWatch("Connection to project")
         val isReinitializing = connector != null && connection != null && params == lastInitParams
@@ -214,6 +217,7 @@ internal class ToolingApiServerImpl(private val project: ProjectImpl) : ITooling
         return@runBuild InitializeResult(true)
       } catch (err: Throwable) {
         log.error("Failed to initialize project", err)
+        logFailureToClient("Failed to initialize project", err)
         notifyBuildFailure(emptyList())
         return@runBuild InitializeResult(false, getTaskFailureType(err))
       }
@@ -223,7 +227,7 @@ internal class ToolingApiServerImpl(private val project: ProjectImpl) : ITooling
   private fun ensureProjectGradleProperties(projectDir: File) {
     try {
       val propsFile = File(projectDir, "gradle.properties")
-      val props = java.util.Properties()
+      val props = Properties()
       if (propsFile.exists()) propsFile.inputStream().use { props.load(it) }
 
       val jvmArgsKey = "org.gradle.jvmargs"
@@ -253,6 +257,51 @@ internal class ToolingApiServerImpl(private val project: ProjectImpl) : ITooling
     } catch (_: Throwable) {
       // best-effort; ignore
     }
+  }
+
+  private fun ensureProjectLocalProperties(projectDir: File) {
+    val sdkPath =
+        System.getenv("ANDROID_HOME")?.takeIf { it.isNotBlank() }
+            ?: System.getenv("ANDROID_SDK_ROOT")?.takeIf { it.isNotBlank() }
+            ?: return
+    val sdkDir = File(sdkPath)
+    if (!sdkDir.isDirectory) {
+      return
+    }
+    try {
+      val localPropsFile = File(projectDir, "local.properties")
+      val props = Properties()
+      if (localPropsFile.exists()) {
+        localPropsFile.inputStream().use { props.load(it) }
+      }
+      val existingSdkDir = props.getProperty("sdk.dir")?.trim().orEmpty()
+      if (existingSdkDir.isEmpty() || !File(existingSdkDir).isDirectory) {
+        props.setProperty("sdk.dir", sdkDir.absolutePath)
+        localPropsFile.outputStream().use { out ->
+          props.store(out, "AndroidCS: generated local SDK location")
+        }
+      }
+    } catch (_: Throwable) {
+      // best-effort; ignore
+    }
+  }
+
+  private fun logFailureToClient(prefix: String, error: Throwable) {
+    val c = client ?: return
+    val messages = LinkedHashSet<String>()
+    var current: Throwable? = error
+    var depth = 0
+    while (current != null && depth < 8) {
+      val msg = current.message?.trim()
+      if (!msg.isNullOrEmpty()) {
+        messages.add("${current.javaClass.simpleName}: $msg")
+      } else {
+        messages.add(current.javaClass.simpleName)
+      }
+      current = current.cause
+      depth++
+    }
+    c.logOutput("$prefix: ${messages.joinToString(" <- ")}")
   }
 
   private fun validateProjectDirectory(projectDirectory: File) =
@@ -322,6 +371,7 @@ internal class ToolingApiServerImpl(private val project: ProjectImpl) : ITooling
         notifyBuildSuccess(message.tasks)
         return@runBuild TaskExecutionResult.SUCCESS
       } catch (error: Throwable) {
+        logFailureToClient("Task execution failed", error)
         notifyBuildFailure(message.tasks)
         return@runBuild TaskExecutionResult(false, getTaskFailureType(error))
       }
@@ -332,13 +382,18 @@ internal class ToolingApiServerImpl(private val project: ProjectImpl) : ITooling
       connector: GradleConnector,
       params: GradleDistributionParams,
   ) {
+    resolveGradleUserHomeDir()?.let { gradleUserHome ->
+      connector.useGradleUserHomeDir(gradleUserHome)
+    }
+
     when (params.type) {
       GradleDistributionType.GRADLE_WRAPPER -> {
         log.info("Using Gradle wrapper for build...")
       }
 
       GradleDistributionType.GRADLE_INSTALLATION -> {
-        val file = File(params.value)
+        val resolvedPath = expandHomePrefix(params.value)
+        val file = File(resolvedPath)
         if (!file.exists() || !file.isDirectory) {
           log.error("Specified Gradle installation does not exist: {}", params)
           return
@@ -352,6 +407,28 @@ internal class ToolingApiServerImpl(private val project: ProjectImpl) : ITooling
         log.info("Using Gradle version '{}'", params.value)
         connector.useGradleVersion(params.value)
       }
+    }
+  }
+
+  private fun resolveGradleUserHomeDir(): File? {
+    val path =
+        System.getenv("GRADLE_USER_HOME")?.takeIf { it.isNotBlank() }
+            ?: System.getenv("HOME")?.takeIf { it.isNotBlank() }?.let { File(it, ".gradle").absolutePath }
+            ?: return null
+    val dir = File(path)
+    if (!dir.exists()) {
+      dir.mkdirs()
+    }
+    return dir.takeIf { it.isDirectory }
+  }
+
+  private fun expandHomePrefix(path: String): String {
+    val home = System.getenv("HOME")?.takeIf { it.isNotBlank() } ?: return path
+    val trimmed = path.trim()
+    return when {
+      trimmed == "~" -> home
+      trimmed.startsWith("~/") -> File(home, trimmed.removePrefix("~/")).absolutePath
+      else -> trimmed
     }
   }
 
@@ -418,6 +495,7 @@ internal class ToolingApiServerImpl(private val project: ProjectImpl) : ITooling
       this.client = null
       this.buildCancellationToken = null // connector.disconnect() cancels any running builds
       this.lastInitParams = null
+      Main.activeProjectDir = null
       Main.future = null
       Main.client = null
 

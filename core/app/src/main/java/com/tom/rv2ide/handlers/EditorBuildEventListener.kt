@@ -30,6 +30,7 @@ import com.tom.rv2ide.preferences.internal.GeneralPreferences
 import com.tom.rv2ide.projects.IProjectManager
 import com.tom.rv2ide.resources.R.string
 import com.tom.rv2ide.services.builder.GradleBuildService
+import com.tom.rv2ide.setup.Setup
 import com.tom.rv2ide.tooling.api.messages.result.BuildInfo
 import com.tom.rv2ide.tooling.events.ProgressEvent
 import com.tom.rv2ide.tooling.events.configuration.ProjectConfigurationStartEvent
@@ -51,6 +52,7 @@ class EditorBuildEventListener : GradleBuildService.EventListener {
   private var enabled = true
   private var activityReference: WeakReference<EditorHandlerActivity> = WeakReference(null)
   private var ndkCheckPerformed = false
+  private val detectedMissingTools = LinkedHashSet<String>()
 
   companion object {
 
@@ -67,16 +69,19 @@ class EditorBuildEventListener : GradleBuildService.EventListener {
     this.activityReference = WeakReference(activity)
     this.enabled = true
     this.ndkCheckPerformed = false // Reset NDK check when activity is set
+    this.detectedMissingTools.clear()
   }
 
   fun release() {
     activityReference.clear()
     this.enabled = false
     this.ndkCheckPerformed = false
+    this.detectedMissingTools.clear()
   }
 
   override fun prepareBuild(buildInfo: BuildInfo) {
     checkActivity("prepareBuild") ?: return
+    detectedMissingTools.clear()
 
     val isFirstBuild = GeneralPreferences.isFirstBuild
     activity.setStatus(
@@ -128,15 +133,29 @@ class EditorBuildEventListener : GradleBuildService.EventListener {
     activity.editorViewModel.isBuildInProgress = false
 
     activity.flashError(R.string.build_status_failed)
+
+    val missingTools = detectedMissingTools.toList()
+    detectedMissingTools.clear()
+    val hostActivity = _activity
+    if (missingTools.isNotEmpty() && hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed) {
+      Setup(hostActivity).promptMissingTools(missingTools) { installed ->
+        if (installed) {
+          hostActivity.flashSuccess("Missing build dependencies installed. Run the build again.")
+        }
+      }
+    }
   }
 
   override fun onOutput(line: String?) {
     checkActivity("onOutput") ?: return
 
-    line?.let { activity.appendBuildOutput(it) }
-    // TODO This can be handled better when ProgressEvents are received from Tooling API server
-    if (line!!.contains("BUILD SUCCESSFUL") || line.contains("BUILD FAILED")) {
-      activity.setStatus(line)
+    line?.let {
+      Setup.detectMissingToolCommand(it)?.let { cmd -> detectedMissingTools.add(cmd) }
+      activity.appendBuildOutput(it)
+      // TODO This can be handled better when ProgressEvents are received from Tooling API server
+      if (it.contains("BUILD SUCCESSFUL") || it.contains("BUILD FAILED")) {
+        activity.setStatus(it)
+      }
     }
   }
 
@@ -168,20 +187,16 @@ class EditorBuildEventListener : GradleBuildService.EventListener {
   }
 
   /** Check if NDK is installed */
-  private fun isNdkInstalled(): Boolean {
-    val ndkBuildFile = File(Environment.ANDROID_HOME, "ndk/28.2.13676358/ndk-build")
-    return ndkBuildFile.exists()
-  }
+  private fun isNdkInstalled(): Boolean = Environment.isNdkInstalled()
 
   /** Show dialog when NDK is not installed but required */
   private fun showNdkNotInstalledDialog(context: Context, onDismiss: () -> Unit = {}) {
     MaterialAlertDialogBuilder(context)
         .setTitle("NDK Not Found")
         .setMessage(
-            "A compatible NDK (version 28.2.13676358) is not installed.\n\n" +
+            "No installed Android NDK was found under ${File(Environment.ANDROID_HOME, "ndk").absolutePath}.\n\n" +
                 "Native code features will be disabled for this project.\n\n" +
-                "To enable native development, please install NDK version 28.2.13676358 " +
-                "open a terminal then run: 'idesetup -y -c -wn'."
+                "To enable native development, install an NDK via IDE Configurations or open a terminal and run 'idesetup -y -c -wn'."
         )
         .setPositiveButton("OK") { dialog, _ ->
           dialog.dismiss()

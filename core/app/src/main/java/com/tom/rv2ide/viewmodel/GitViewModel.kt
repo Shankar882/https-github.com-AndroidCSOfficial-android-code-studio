@@ -363,7 +363,7 @@ class GitViewModel : ViewModel() {
                     _operationResult.postValue(
                         OperationResult(
                             success = false,
-                            message = "Failed to clone repository"
+                            message = gitManager?.lastError ?: "Failed to clone repository"
                         )
                     )
                 }

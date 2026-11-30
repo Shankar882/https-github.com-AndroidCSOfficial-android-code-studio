@@ -73,7 +73,12 @@ class InitFragment : Fragment() {
         }
         
         binding.buttonOpenRepo.setOnClickListener {
-            viewModel.openExistingRepository(GCProperties.userProject)
+            val projectPath = GCProperties.userProjectOrNull
+            if (projectPath != null) {
+                viewModel.openExistingRepository(projectPath)
+            } else {
+                Snackbar.make(binding.root, "No project directory is open", Snackbar.LENGTH_SHORT).show()
+            }
         }
     }
     
@@ -84,7 +89,11 @@ class InitFragment : Fragment() {
                     // Repository is ready, MainActivity will handle navigation
                 }
                 RepositoryStatus.ERROR -> {
-                    Snackbar.make(binding.root, "Failed to initialize repository", Snackbar.LENGTH_LONG).show()
+                    val reason = viewModel.operationResult.value
+                        ?.takeIf { !it.success }
+                        ?.message
+                        ?: "Failed to initialize repository"
+                    Snackbar.make(binding.root, reason, Snackbar.LENGTH_LONG).show()
                 }
                 else -> {}
             }
@@ -127,7 +136,7 @@ class InitFragment : Fragment() {
             # Binary files should be left untouched
             *.jar           binary
         """.trimIndent()
-        val userProject = GCProperties.userProject
+        val userProject = GCProperties.userProjectOrNull ?: return
         val files = arrayOf("${userProject}/.gitignore", "${userProject}/.gitattributes")
         val content = arrayOf(ctGitIgnore, ctGitAttributes)
     
@@ -137,26 +146,36 @@ class InitFragment : Fragment() {
     }
     
     private fun showInitializeDialog() {
+        val projectPath = GCProperties.userProjectOrNull
+        if (projectPath == null) {
+            Snackbar.make(binding.root, "No project directory is open", Snackbar.LENGTH_SHORT).show()
+            return
+        }
         val dialogView = layoutInflater.inflate(R.layout.dialog_branch_name, null)
         val editText = dialogView.findViewById<TextInputEditText>(R.id.editTextBranchName)
         editText.setText("main")
         
         MaterialAlertDialogBuilder(requireContext())
             .setTitle("Initialize Repository")
-            .setMessage("Initialize a new Git repository at:\n${GCProperties.userProject}\n\nChoose initial branch name:")
+            .setMessage("Initialize a new Git repository at:\n$projectPath\n\nChoose initial branch name:")
             .setView(dialogView)
             .setPositiveButton("Initialize") { _, _ ->
                 val branchName = editText.text.toString().trim()
                 val finalBranchName = if (branchName.isBlank()) "main" else branchName
                 
                 createGitIgnoreAndOthers()
-                viewModel.initializeRepository(GCProperties.userProject, finalBranchName)
+                viewModel.initializeRepository(projectPath, finalBranchName)
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
         
     private fun showCloneDialog() {
+        val projectPath = GCProperties.userProjectOrNull
+        if (projectPath == null) {
+            Snackbar.make(binding.root, "No project directory is open", Snackbar.LENGTH_SHORT).show()
+            return
+        }
         val dialogView = layoutInflater.inflate(R.layout.dialog_clone, null)
         val editTextUrl = dialogView.findViewById<TextInputEditText>(R.id.editTextCloneUrl)
         val editTextUsername = dialogView.findViewById<TextInputEditText>(R.id.editTextCloneUsername)
@@ -164,15 +183,15 @@ class InitFragment : Fragment() {
         
         MaterialAlertDialogBuilder(requireContext())
             .setTitle("Clone Repository")
-            .setMessage("Clone to: ${GCProperties.userProject}")
+            .setMessage("Clone to: $projectPath")
             .setView(dialogView)
             .setPositiveButton("Clone") { _, _ ->
-                val url = editTextUrl.text.toString()
-                val username = editTextUsername.text.toString().takeIf { it.isNotBlank() }
-                val password = editTextPassword.text.toString().takeIf { it.isNotBlank() }
+                val url = editTextUrl.text?.toString()?.trim().orEmpty()
+                val username = editTextUsername.text?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                val password = editTextPassword.text?.toString()?.takeIf { it.isNotBlank() }
                 
                 if (url.isNotBlank()) {
-                    viewModel.cloneRepository(url, GCProperties.userProject, username, password)
+                    viewModel.cloneRepository(url, projectPath, username, password)
                 } else {
                     Snackbar.make(binding.root, "URL cannot be empty", Snackbar.LENGTH_SHORT).show()
                 }

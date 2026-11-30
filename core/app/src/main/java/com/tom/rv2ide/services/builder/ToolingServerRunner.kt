@@ -20,6 +20,7 @@ package com.tom.rv2ide.services.builder
 import android.util.Log
 import ch.qos.logback.core.CoreConstants
 import com.termux.shared.reflection.ReflectionUtils
+import com.tom.rv2ide.managers.ToolsManager
 import com.tom.rv2ide.shell.executeProcessAsync
 import com.tom.rv2ide.tasks.cancelIfActive
 import com.tom.rv2ide.tasks.ifCancelledOrInterrupted
@@ -73,8 +74,21 @@ internal class ToolingServerRunner(
   fun startAsync(envs: Map<String, String>) =
       runnerScope
           .launch {
-            var process: Process?
+            var process: Process? = null
+            var notifiedExit = false
             try {
+              ToolsManager.awaitInitialized()
+              if (!Environment.JAVA.exists() || !Environment.JAVA.canExecute()) {
+                throw IllegalStateException(
+                    "Java executable missing or not executable: ${Environment.JAVA.absolutePath}"
+                )
+              }
+              if (!Environment.TOOLING_API_JAR.exists()) {
+                throw IllegalStateException(
+                    "Tooling API JAR missing: ${Environment.TOOLING_API_JAR.absolutePath}"
+                )
+              }
+
               log.info("Starting tooling API server...")
               val command =
                   listOf(
@@ -126,11 +140,14 @@ internal class ToolingServerRunner(
                   launch(Dispatchers.IO) {
                     try {
                       process?.waitFor()
-                      log.info(
-                          "Tooling API process exited with code : {}",
-                          process?.exitValue() ?: "<unknown>",
-                      )
+                      val exitCode = process?.exitValue() ?: -1
+                      log.info("Tooling API process exited with code : {}", exitCode)
+                      isStarted = false
                       process = null
+                      if (!notifiedExit) {
+                        notifiedExit = true
+                        observer?.onServerExited(exitCode)
+                      }
                     } finally {
                       log.info("Destroying Tooling API process...")
                       process?.destroyForcibly()
@@ -194,6 +211,11 @@ internal class ToolingServerRunner(
               if (e !is CancellationException) {
                 log.error("Unable to start tooling API server", e)
                 Log.e("ToolingServerRunner", "Unable to start tooling API server", e)
+                isStarted = false
+                if (!notifiedExit) {
+                  notifiedExit = true
+                  observer?.onServerExited(-1)
+                }
               }
             }
           }

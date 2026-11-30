@@ -377,7 +377,6 @@ class KotlinWorkspaceSetup(private val context: Context, private val workspace: 
       if (mainModule != null) {
         compilerService = KotlinCompilerProvider.get(mainModule)
         KslLogs.info("Initialized compiler service for: {}", mainModule.path)
-        Index.setIsIndexing(true)
         LogStream.emitLineBlocking("Initialized compiler service for: ${mainModule.path}")
       } else {
         KslLogs.warn("No Android module found, using default compiler")

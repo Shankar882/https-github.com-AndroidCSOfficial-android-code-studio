@@ -508,19 +508,37 @@ class GitManager(private val projectPath: String) {
         }
     }
     
+    @Volatile
+    var lastError: String? = null
+        private set
+
     fun clone(remoteUrl: String, localPath: String, username: String? = null, password: String? = null): Boolean {
+        lastError = null
+        val url = remoteUrl.trim()
+        if (url.isEmpty()) {
+            lastError = "Repository URL cannot be empty"
+            return false
+        }
+        val targetDir = File(localPath)
+        val existingEntries = targetDir.listFiles()?.filter { it.name != ".gitignore" && it.name != ".gitattributes" }
+        if (targetDir.exists() && !existingEntries.isNullOrEmpty()) {
+            lastError = "Target directory is not empty: ${targetDir.absolutePath}"
+            return false
+        }
         return try {
             val cloneCommand = Git.cloneRepository()
-            cloneCommand.setURI(remoteUrl)
-            cloneCommand.setDirectory(File(localPath))
-            
-            cloneCommand.setCredentialsProvider(
-                org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider(
-                    username ?: "", 
-                    password ?: ""
+            cloneCommand.setURI(url)
+            cloneCommand.setDirectory(targetDir)
+
+            if (!username.isNullOrBlank() || !password.isNullOrBlank()) {
+                cloneCommand.setCredentialsProvider(
+                    org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider(
+                        username ?: "",
+                        password ?: ""
+                    )
                 )
-            )
-            
+            }
+
             git = cloneCommand.call()
             repository = git?.repository
             loadGitIgnore()
@@ -528,6 +546,7 @@ class GitManager(private val projectPath: String) {
             true
         } catch (e: Exception) {
             e.printStackTrace()
+            lastError = e.localizedMessage?.takeIf { it.isNotBlank() } ?: e.message ?: "Clone failed"
             false
         }
     }

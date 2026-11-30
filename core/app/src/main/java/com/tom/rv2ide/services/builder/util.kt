@@ -19,13 +19,15 @@ package com.tom.rv2ide.services.builder
 
 import com.tom.rv2ide.preferences.internal.BuildPreferences
 import com.tom.rv2ide.tooling.api.messages.GradleDistributionParams
+import com.tom.rv2ide.utils.Environment
 
 /** The distribution params. This considers [gradleInstallationDir] preference as well. */
 val gradleDistributionParams: GradleDistributionParams
   get() {
-    if (BuildPreferences.gradleInstallationDir.isBlank()) {
+    val installDir = BuildPreferences.gradleInstallationDir.trim()
+    if (installDir.isEmpty()) {
       return GradleDistributionParams.WRAPPER
     }
 
-    return GradleDistributionParams.forInstallationDir(BuildPreferences.gradleInstallationDir)
+    return GradleDistributionParams.forInstallationDir(Environment.expandHomePath(installDir))
   }

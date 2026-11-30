@@ -29,8 +29,10 @@ import com.tom.rv2ide.adapter.FileAdapter
 import com.tom.rv2ide.databinding.DialogFileBrowserBinding
 import com.tom.rv2ide.R
 import com.tom.rv2ide.models.FileItem
-import com.tom.rv2ide.utils.PathPreferences
+import com.tom.rv2ide.utils.Environment as IdeEnvironment
+import com.tom.rv2ide.utils.FileBrowserNavigationHelper
 import com.tom.rv2ide.utils.FileIconManager
+import com.tom.rv2ide.utils.PathPreferences
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -55,8 +57,8 @@ class FileBrowserDialogFragment : DialogFragment() {
     private var operationType: OperationType = OperationType.COPY
     private var onOperationCompleteListener: (() -> Unit)? = null
 
-    private val rootPath: String by lazy { 
-        Environment.getExternalStorageDirectory().path 
+    private val rootPath: String by lazy {
+        FileBrowserNavigationHelper.defaultStartPath()
     }
     private var currentPath: String = ""
 
@@ -73,13 +75,12 @@ class FileBrowserDialogFragment : DialogFragment() {
             requireArguments().getString(ARG_OPERATION_TYPE, OperationType.COPY.name)
         )
         setStyle(STYLE_NORMAL, android.R.style.Theme_Translucent_NoTitleBar)
-        
-        // Initialize currentPath here, BEFORE onViewCreated
+
         val argInitialPath = arguments?.getString(ARG_INITIAL_PATH)
-        currentPath = when {
-            argInitialPath != null && File(argInitialPath).exists() -> argInitialPath
-            else -> PathPreferences.getDialogPath(requireContext(), rootPath)
-        }
+        currentPath = FileBrowserNavigationHelper.resolveInitialPath(
+            argInitialPath ?: PathPreferences.getDialogPath(requireContext(), rootPath),
+            rootPath
+        )
     }
 
     override fun onCreateView(
@@ -98,13 +99,20 @@ class FileBrowserDialogFragment : DialogFragment() {
         setupFab()
         setupBackPressedHandler()
         setupCancelOnTouchOutside()
-        listFiles(currentPath)
-        animateDialogEntry()
 
         binding.gotoMyProj.setOnClickListener {
-            listFiles(FBProperties.userProject)
+            listFiles(FBProperties.userProjectOrNull ?: IdeEnvironment.PROJECTS_DIR.absolutePath)
+        }
+        binding.tvCurrentPathDialog.setOnClickListener { showQuickJump() }
+        binding.btnDialogAppHome.setOnClickListener {
+            IdeEnvironment.HOME?.absolutePath?.let(::listFiles)
+        }
+        binding.btnDialogGoPath.setOnClickListener {
+            FileBrowserNavigationHelper.showGoToPathDialog(requireContext(), currentPath, ::listFiles)
         }
 
+        listFiles(currentPath)
+        animateDialogEntry()
     }
 
     private fun setupCancelOnTouchOutside() {
@@ -138,6 +146,24 @@ class FileBrowserDialogFragment : DialogFragment() {
         binding.toolbarDialog.setNavigationOnClickListener {
             handleBackPress()
         }
+
+        binding.toolbarDialog.menu.add("Quick Jump").apply {
+            setIcon(R.drawable.ic_folder)
+            setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_IF_ROOM)
+            setOnMenuItemClickListener {
+                showQuickJump()
+                true
+            }
+        }
+    }
+
+    private fun showQuickJump() {
+        FileBrowserNavigationHelper.showQuickJumpDialog(
+            requireContext(),
+            currentPath,
+            FBProperties.userProjectOrNull,
+            ::listFiles
+        )
     }
 
     private fun setupBackPressedHandler() {
@@ -185,13 +211,9 @@ class FileBrowserDialogFragment : DialogFragment() {
     }
 
     private fun handleBackPress() {
-        if (currentPath != rootPath) {
-            val parent = File(currentPath).parent
-            if (parent != null) {
-                listFiles(parent)
-            } else {
-                animateDialogExit()
-            }
+        val parent = FileBrowserNavigationHelper.parentPath(currentPath)
+        if (parent != null) {
+            listFiles(parent)
         } else {
             animateDialogExit()
         }
@@ -281,6 +303,11 @@ class FileBrowserDialogFragment : DialogFragment() {
             return
         }
 
+        if (!destinationDir.canWrite()) {
+            Toast.makeText(requireContext(), "Destination folder is not writable without root", Toast.LENGTH_SHORT).show()
+            return
+        }
+
         if (destinationFile.exists()) {
             Toast.makeText(
                 requireContext(), 
@@ -300,7 +327,9 @@ class FileBrowserDialogFragment : DialogFragment() {
         }
 
         // Check if trying to move a directory into itself
-        if (sourceFile.isDirectory && destinationFile.absolutePath.startsWith(sourceFile.absolutePath)) {
+        if (sourceFile.isDirectory &&
+            (destinationDir.absolutePath == sourceFile.absolutePath ||
+                destinationDir.absolutePath.startsWith("${sourceFile.absolutePath}${File.separator}"))) {
             Toast.makeText(
                 requireContext(), 
                 "Cannot move a folder into itself", 
@@ -360,6 +389,11 @@ class FileBrowserDialogFragment : DialogFragment() {
 
         if (!sourceFile.exists()) {
             Toast.makeText(requireContext(), "Source file doesn't exist", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (!destinationDir.canWrite()) {
+            Toast.makeText(requireContext(), "Destination folder is not writable without root", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -441,68 +475,64 @@ class FileBrowserDialogFragment : DialogFragment() {
         }
     }
 
-    private fun listFiles(path: String) {
+    private fun listFiles(rawPath: String) {
+        val path = FileBrowserNavigationHelper.normalizePath(rawPath)
         currentPath = path
         binding.tvCurrentPathDialog.text = path
-        
+
         val gotoMyProj: MaterialButton = binding.gotoMyProj
-        
-        if (currentPath != FBProperties.userProject) {
+        val targetProjectPath = FBProperties.userProjectOrNull ?: IdeEnvironment.PROJECTS_DIR.absolutePath
+        gotoMyProj.text = if (FBProperties.userProjectOrNull != null) "Goto My project" else "ACS Projects"
+
+        if (currentPath != targetProjectPath) {
             if (gotoMyProj.visibility != View.VISIBLE) {
                 gotoMyProj.apply {
                     alpha = 0f
                     visibility = View.VISIBLE
                     animate()
-                    .alpha(1f)
-                    .setDuration(200)
-                    .start()
+                        .alpha(1f)
+                        .setDuration(200)
+                        .start()
                 }
             }
-        } else {
-            if (gotoMyProj.visibility == View.VISIBLE) {
-                gotoMyProj.animate()
+        } else if (gotoMyProj.visibility == View.VISIBLE) {
+            gotoMyProj.animate()
                 .alpha(0f)
                 .setDuration(200)
-                .withEndAction {
-                    gotoMyProj.visibility = View.GONE
-                }
+                .withEndAction { gotoMyProj.visibility = View.GONE }
                 .start()
-            }
         }
-        
-        // Save the current path
+
         PathPreferences.saveDialogPath(requireContext(), path)
 
-        binding.toolbarDialog.navigationIcon = if (path == rootPath) {
+        binding.toolbarDialog.navigationIcon = if (path == "/") {
             null
         } else {
             ContextCompat.getDrawable(requireContext(), R.drawable.ic_arrow_back)
         }
 
-        val file = File(path)
-
-        if (!file.exists()) {
-            Toast.makeText(requireContext(), "Directory doesn't exist: ${file.name}", Toast.LENGTH_SHORT).show()
-            return
+        when (val result = FileBrowserNavigationHelper.readDirectory(path)) {
+            is FileBrowserNavigationHelper.DirectoryListing.Accessible -> {
+                fileAdapter.updateData(result.items)
+                binding.rvFilesDialog.visibility = View.VISIBLE
+                binding.emptyStateContainerDialog.visibility = View.GONE
+            }
+            is FileBrowserNavigationHelper.DirectoryListing.EmptyReadable -> {
+                fileAdapter.updateData(emptyList())
+                binding.rvFilesDialog.visibility = View.GONE
+                binding.emptyStateContainerDialog.visibility = View.VISIBLE
+                binding.emptyStateTitleDialog.text = "Folder is Empty"
+                binding.emptyStateMessageDialog.text = "No items inside $path."
+            }
+            is FileBrowserNavigationHelper.DirectoryListing.RestrictedWithoutRoot -> {
+                fileAdapter.updateData(emptyList())
+                binding.rvFilesDialog.visibility = View.GONE
+                binding.emptyStateContainerDialog.visibility = View.VISIBLE
+                binding.emptyStateTitleDialog.text = "Protected Directory (No Root)"
+                binding.emptyStateMessageDialog.text = result.message
+            }
         }
 
-        if (!file.canRead()) {
-            Toast.makeText(requireContext(), "Cannot read directory: ${file.name}", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val filesAndFolders = file.listFiles()
-
-        if (filesAndFolders == null) {
-            Toast.makeText(requireContext(), "Cannot access folder", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val fileItems = filesAndFolders.map {
-            FileItem(it.name, it.path, it.isDirectory)
-        }.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
-
-        fileAdapter.updateData(fileItems)
         binding.rvFilesDialog.scrollToPosition(0)
     }
 

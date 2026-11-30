@@ -28,6 +28,7 @@ class IPackageInstaller {
 
   companion object {
     private const val TAG = "IPackageInstaller"
+    private const val MAX_LOG_LINES = 40
   }
 
   @Throws(IOException::class, IllegalArgumentException::class)
@@ -43,16 +44,16 @@ class IPackageInstaller {
       throw IllegalArgumentException("Path is not a file: $xzFilePath")
     }
 
+    var createdOutputDir = false
     if (!outputDirectory.exists()) {
-      val created = outputDirectory.mkdirs()
-      Log.d(TAG, "Created output directory: $created")
+      createdOutputDir = outputDirectory.mkdirs()
+      Log.d(TAG, "Created output directory: $createdOutputDir")
     }
 
     if (!outputDirectory.isDirectory) {
       throw IllegalArgumentException("Output path is not a directory: $outputDir")
     }
 
-    // Check if output directory is writable
     if (!outputDirectory.canWrite()) {
       throw IllegalArgumentException("Output directory is not writable: $outputDir")
     }
@@ -72,7 +73,7 @@ class IPackageInstaller {
     val processBuilder =
         ProcessBuilder(
             tarBinary.absolutePath,
-            "-xvf", // verbose to see what's happening
+            "-xf",
             xzFile.absolutePath,
             "-C",
             outputDirectory.absolutePath,
@@ -88,29 +89,25 @@ class IPackageInstaller {
 
     val process = processBuilder.start()
 
-    val outputLines = mutableListOf<String>()
-    val errorLines = mutableListOf<String>()
+    // Keep only recent diagnostic lines so huge archives (like the NDK) don't bloat memory
+    val recentOutput = ArrayDeque<String>(MAX_LOG_LINES)
+    val recentErrors = ArrayDeque<String>(MAX_LOG_LINES)
 
-    // Capture stdout
     val outputReader = Thread {
       try {
         process.inputStream.bufferedReader().useLines { lines ->
-          lines.forEach { line ->
-            outputLines.add(line)
-            Log.d(TAG, "tar stdout: $line")
-          }
+          lines.forEach { line -> appendBounded(recentOutput, line) }
         }
       } catch (e: Exception) {
         Log.e(TAG, "Error reading stdout", e)
       }
     }
 
-    // Capture stderr
     val errorReader = Thread {
       try {
         process.errorStream.bufferedReader().useLines { lines ->
           lines.forEach { line ->
-            errorLines.add(line)
+            appendBounded(recentErrors, line)
             Log.e(TAG, "tar stderr: $line")
           }
         }
@@ -124,30 +121,39 @@ class IPackageInstaller {
 
     val exitCode = process.waitFor()
 
-    outputReader.join(5000) // Wait max 5 seconds
+    outputReader.join(5000)
     errorReader.join(5000)
 
-    // List what's in the output directory
     val extractedFiles = outputDirectory.listFiles()
-    Log.d(TAG, "Files in output directory: ${extractedFiles?.size ?: 0}")
-    extractedFiles?.forEach { file ->
-      Log.d(TAG, "  - ${file.name} (${if (file.isDirectory) "dir" else "file"})")
-    }
-
     if (exitCode != 0) {
+      if (createdOutputDir && extractedFiles.isNullOrEmpty()) {
+        outputDirectory.delete()
+      }
       val errorMsg =
           "tar extraction failed with exit code: $exitCode\n" +
-              "stdout: ${outputLines.joinToString("\n")}\n" +
-              "stderr: ${errorLines.joinToString("\n")}"
+              "stdout: ${recentOutput.joinToString("\n")}\n" +
+              "stderr: ${recentErrors.joinToString("\n")}"
       Log.e(TAG, errorMsg)
       throw IOException(errorMsg)
     }
 
     if (extractedFiles.isNullOrEmpty()) {
+      if (createdOutputDir) {
+        outputDirectory.delete()
+      }
       throw IOException("Extraction completed but no files found in output directory")
     }
 
-    Log.d(TAG, "Extraction successful!")
+    Log.d(TAG, "Extraction completed (${extractedFiles.size} top-level entries)")
+  }
+
+  private fun appendBounded(buffer: ArrayDeque<String>, line: String) {
+    synchronized(buffer) {
+      if (buffer.size >= MAX_LOG_LINES) {
+        buffer.removeFirst()
+      }
+      buffer.addLast(line)
+    }
   }
 
   fun extractXzArchiveSimple(xzFilePath: String, outputDir: String): Boolean {

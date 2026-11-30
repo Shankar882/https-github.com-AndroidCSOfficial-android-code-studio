@@ -19,6 +19,7 @@ package com.tom.rv2ide.templates.preferences
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.tom.rv2ide.utils.Environment
 
 /*
  * @author Mohammed-baqer-null @ https://github.com/Mohammed-baqer-null
@@ -35,7 +36,14 @@ object WizardPreferences {
   }
 
   fun getLastSaveLocation(context: Context): String? {
-    return getPrefs(context).getString(KEY_LAST_SAVE_LOCATION, null)
+    val saved = getPrefs(context).getString(KEY_LAST_SAVE_LOCATION, null)?.takeIf { it.isNotBlank() }
+        ?: return null
+    if (Environment.isLegacyProjectsPath(saved)) {
+      val migrated = Environment.PROJECTS_DIR.absolutePath
+      setLastSaveLocation(context, migrated)
+      return migrated
+    }
+    return saved
   }
 
   fun setLastSaveLocation(context: Context, path: String) {

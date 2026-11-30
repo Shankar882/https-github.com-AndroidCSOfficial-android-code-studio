@@ -212,19 +212,15 @@ private fun AndroidModuleTemplateBuilder.hasNativeFiles(): Boolean {
   return androidMkFile.exists() || cmakeListsFile.exists()
 }
 
-private fun AndroidModuleTemplateBuilder.isNdkInstalled(): Boolean {
-  val ndkBuildFile = File(Environment.ANDROID_HOME, "ndk/28.2.13676358/ndk-build")
-  return ndkBuildFile.exists()
-}
+private fun AndroidModuleTemplateBuilder.isNdkInstalled(): Boolean = Environment.isNdkInstalled()
 
 private fun AndroidModuleTemplateBuilder.showNdkNotInstalledDialog(context: Context) {
   MaterialAlertDialogBuilder(context)
       .setTitle("NDK Not Found")
       .setMessage(
-          "A compatible NDK (version 28.2.13676358) is not installed.\n\n" +
+          "No installed Android NDK was found under ${File(Environment.ANDROID_HOME, "ndk").absolutePath}.\n\n" +
               "Native code features will be disabled for this project.\n\n" +
-              "To enable native development, please install NDK version 28.2.13676358 " +
-              "open a terminal then run: 'idesetup -y -c -wn'."
+              "To enable native development, install an NDK via IDE Configurations or open a terminal and run 'idesetup -y -c -wn'."
       )
       .setPositiveButton("OK") { dialog, _ -> dialog.dismiss() }
       .setCancelable(false)
@@ -234,7 +230,8 @@ private fun AndroidModuleTemplateBuilder.showNdkNotInstalledDialog(context: Cont
 private fun AndroidModuleTemplateBuilder.buildGradleSrcKts(isComposeModule: Boolean): String {
   val shouldUseNdk = data.useNdk
   val hasNative = hasNativeFiles() || shouldUseNdk
-  val ndkInstalled = isNdkInstalled()
+  val installedNdkVersion = Environment.getHighestInstalledNdkVersion()
+  val ndkInstalled = installedNdkVersion != null
 
   // Calculate compileSdk value first
   val compileSdkValue = if (isComposeModule) 36 else data.versions.compileSdk.api
@@ -250,7 +247,7 @@ plugins {
 android {
     namespace = "${data.packageName}"
     compileSdk = $compileSdkValue
-    ${if (hasNative && ndkInstalled) """ndkVersion = "28.2.13676358"""" else ""}
+    ${if (hasNative && ndkInstalled) """ndkVersion = "$installedNdkVersion"""" else ""}
     
     defaultConfig {
         applicationId = "${data.packageName}"
@@ -302,7 +299,8 @@ ${dependencies()}
 private fun AndroidModuleTemplateBuilder.buildGradleSrcGroovy(isComposeModule: Boolean): String {
   val shouldUseNdk = data.useNdk
   val hasNative = hasNativeFiles() || shouldUseNdk
-  val ndkInstalled = isNdkInstalled()
+  val installedNdkVersion = Environment.getHighestInstalledNdkVersion()
+  val ndkInstalled = installedNdkVersion != null
 
   // Calculate compileSdk value first
   val compileSdkValue = if (isComposeModule) 36 else data.versions.compileSdk.api
@@ -319,7 +317,7 @@ plugins {
 android {
     namespace '${data.packageName}'
     compileSdk $compileSdkValue
-    ${if (hasNative && ndkInstalled) """ndkVersion '28.2.13676358'""" else ""}
+    ${if (hasNative && ndkInstalled) """ndkVersion '$installedNdkVersion'""" else ""}
     
     defaultConfig {
         applicationId "${data.packageName}"

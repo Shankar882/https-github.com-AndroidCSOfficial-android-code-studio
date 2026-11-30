@@ -160,34 +160,7 @@ class MainFragment : BaseFragment() {
 
     recyclerView.layoutManager = LinearLayoutManager(requireContext())
 
-    val projectDirProjects =
-        GeneralFileUtils.listDirsInDirectory(Environment.PROJECTS_DIR).filter {
-          isValidAndroidProject(it)
-        }
-
-    val recentProjectPaths = WizardPreferences.getRecentProjects(requireContext())
-    val recentProjectFiles =
-        recentProjectPaths.mapNotNull { path ->
-          val file = File(path)
-          if (file.exists() && file.isDirectory && isValidAndroidProject(file)) file else null
-        }
-
-    val allProjectsMap = mutableMapOf<String, File>()
-
-    recentProjectFiles.forEach { file -> allProjectsMap[file.absolutePath] = file }
-
-    projectDirProjects.forEach { file -> allProjectsMap[file.absolutePath] = file }
-
-    val projectDirs =
-        allProjectsMap.values
-            .toList()
-            .sortedWith(
-                compareBy<File> { project ->
-                      val recentIndex = recentProjectPaths.indexOf(project.absolutePath)
-                      if (recentIndex >= 0) recentIndex else Int.MAX_VALUE
-                    }
-                    .thenByDescending { it.lastModified() }
-            )
+    val projectDirs = loadAvailableProjects()
 
     var adapter: ProjectsListAdapter? = null
 
@@ -207,39 +180,7 @@ class MainFragment : BaseFragment() {
               },
               onProjectLongClick = { project ->
                 showProjectOptionsDialog(project) {
-                  val updatedProjectDirProjects =
-                      GeneralFileUtils.listDirsInDirectory(Environment.PROJECTS_DIR).filter {
-                        isValidAndroidProject(it)
-                      }
-                  val updatedRecentProjectPaths =
-                      WizardPreferences.getRecentProjects(requireContext())
-                  val updatedRecentProjectFiles =
-                      updatedRecentProjectPaths.mapNotNull { path ->
-                        val file = File(path)
-                        if (file.exists() && file.isDirectory && isValidAndroidProject(file)) file
-                        else null
-                      }
-
-                  val updatedAllProjectsMap = mutableMapOf<String, File>()
-                  updatedRecentProjectFiles.forEach { file ->
-                    updatedAllProjectsMap[file.absolutePath] = file
-                  }
-                  updatedProjectDirProjects.forEach { file ->
-                    updatedAllProjectsMap[file.absolutePath] = file
-                  }
-
-                  val updatedDirs =
-                      updatedAllProjectsMap.values
-                          .toList()
-                          .sortedWith(
-                              compareBy<File> { proj ->
-                                    val recentIndex =
-                                        updatedRecentProjectPaths.indexOf(proj.absolutePath)
-                                    if (recentIndex >= 0) recentIndex else Int.MAX_VALUE
-                                  }
-                                  .thenByDescending { it.lastModified() }
-                          )
-
+                  val updatedDirs = loadAvailableProjects()
                   adapter?.updateProjects(updatedDirs)
 
                   if (updatedDirs.isEmpty()) {
@@ -636,6 +577,39 @@ class MainFragment : BaseFragment() {
     bottomSheet.show()
   }
 
+  private fun loadAvailableProjects(): List<File> {
+    val ctx = requireContext()
+    val recentPaths = WizardPreferences.getRecentProjects(ctx)
+    val recentByCanonical = mutableMapOf<String, Int>()
+    val deduped = linkedMapOf<String, File>()
+
+    fun canonicalKey(file: File): String =
+        runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+
+    recentPaths.forEachIndexed { index, path ->
+      val file = File(path)
+      if (file.exists() && file.isDirectory && isValidAndroidProject(file)) {
+        val key = canonicalKey(file)
+        recentByCanonical.putIfAbsent(key, index)
+        deduped.putIfAbsent(key, file)
+      }
+    }
+
+    // Scan private ACSProjects first, then legacy shared AndroidIDEProjects so older projects stay visible
+    listOfNotNull(Environment.PROJECTS_DIR, Environment.LEGACY_PROJECTS_DIR)
+        .filter { it.exists() && it.isDirectory }
+        .forEach { root ->
+          GeneralFileUtils.listDirsInDirectory(root)
+              .filter { isValidAndroidProject(it) }
+              .forEach { dir -> deduped.putIfAbsent(canonicalKey(dir), dir) }
+        }
+
+    return deduped.values.sortedWith(
+        compareBy<File> { recentByCanonical[canonicalKey(it)] ?: Int.MAX_VALUE }
+            .thenByDescending { it.lastModified() }
+    )
+  }
+
   private fun doClone(repo: String?, branch: String? = null, options: List<String> = emptyList()) {
     if (repo.isNullOrBlank()) {
       log.warn("Unable to clone repo. Invalid repo URL : {}'", repo)
@@ -643,9 +617,32 @@ class MainFragment : BaseFragment() {
       return
     }
 
-    var url = repo.trim()
+    val cleanedInput = repo.trim().trimEnd('/')
+    if (cleanedInput.isBlank()) {
+      flashError(string.git_clone_invalid_url)
+      return
+    }
+
+    var url = cleanedInput
     if (!url.endsWith(".git")) {
       url += ".git"
+    }
+
+    val repoName = url.removeSuffix(".git").substringAfterLast('/')
+    if (repoName.isBlank() || repoName == "." || repoName == "..") {
+      flashError(string.git_clone_invalid_url)
+      return
+    }
+
+    val projectsRoot = Environment.mkdirIfNotExits(Environment.PROJECTS_DIR)
+    val targetDir = File(projectsRoot, repoName)
+    if (targetDir.exists() && !targetDir.listFiles().isNullOrEmpty()) {
+      showCloneError(
+          IllegalStateException(
+              "Destination folder already exists and is not empty:\n${targetDir.absolutePath}"
+          )
+      )
+      return
     }
 
     val builder = DialogUtils.newMaterialDialogBuilder(requireContext())
@@ -654,13 +651,11 @@ class MainFragment : BaseFragment() {
     binding.message.visibility = View.VISIBLE
 
     builder.setTitle(string.git_clone_in_progress)
-    builder.setMessage(url)
+    builder.setMessage("$url\n-> ${targetDir.absolutePath}")
     builder.setView(binding.root)
     builder.setCancelable(false)
 
-    val repoName = url.substringAfterLast('/').substringBeforeLast(".git")
-    val targetDir = File(Environment.PROJECTS_DIR, repoName)
-
+    val dirExistedBefore = targetDir.exists()
     val progress = GitCloneProgressMonitor(binding.progress, binding.message)
     val coroutineScope = (activity as? BaseIDEActivity?)?.activityScope ?: viewLifecycleScope
 
@@ -690,8 +685,11 @@ class MainFragment : BaseFragment() {
 
                 cloneCommand.call()
               } catch (err: Throwable) {
+                if (!dirExistedBefore && targetDir.exists()) {
+                  targetDir.deleteRecursively()
+                }
                 if (!progress.isCancelled) {
-                  err.printStackTrace()
+                  log.error("Failed to clone repository {}", url, err)
                   withContext(Dispatchers.Main) {
                     getDialog?.invoke()?.also { if (it.isShowing) it.dismiss() }
                     showCloneError(err)
@@ -704,7 +702,13 @@ class MainFragment : BaseFragment() {
             git?.close()
           } finally {
             val success = git != null
+            if (success) {
+              Environment.trySymlinkToLegacyProjects(targetDir)
+            }
             withContext(Dispatchers.Main) {
+              if (success) {
+                WizardPreferences.addRecentProject(requireContext(), targetDir.absolutePath)
+              }
               getDialog?.invoke()?.also { dialog ->
                 if (dialog.isShowing) dialog.dismiss()
                 if (success) flashSuccess(string.git_clone_success)
@@ -729,9 +733,13 @@ class MainFragment : BaseFragment() {
       return
     }
 
+    val message =
+        error.localizedMessage?.takeIf { it.isNotBlank() }
+            ?: error.message?.takeIf { it.isNotBlank() }
+            ?: error.javaClass.simpleName
     val builder = DialogUtils.newMaterialDialogBuilder(requireContext())
     builder.setTitle(string.git_clone_failed)
-    builder.setMessage(error.localizedMessage)
+    builder.setMessage(message)
     builder.setPositiveButton(android.R.string.ok, null)
     builder.show()
   }

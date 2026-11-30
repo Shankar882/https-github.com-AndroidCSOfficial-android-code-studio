@@ -28,8 +28,10 @@ import com.tom.rv2ide.tooling.api.util.ToolingApiLauncher
 import com.tom.rv2ide.tooling.impl.internal.ProjectImpl
 import com.tom.rv2ide.tooling.impl.progress.ForwardingProgressListener
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.Properties
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
@@ -46,10 +48,18 @@ object Main {
 
   @Volatile var future: Future<Void?>? = null
 
+  @Volatile var activeProjectDir: File? = null
+
   @JvmStatic
   fun main(args: Array<String>) {
     // disable the JVM std.err appender
     System.setProperty(JvmStdErrAppender.PROP_JVM_STDERR_APPENDER_ENABLED, "false")
+
+    // Align OpenJDK user.home and tmpdir with Termux/IDE env instead of getpwuid or /tmp fallbacks
+    System.getenv("HOME")?.takeIf { it.isNotBlank() }?.let { System.setProperty("user.home", it) }
+    System.getenv("TMPDIR")?.takeIf { it.isNotBlank() }?.let {
+      System.setProperty("java.io.tmpdir", it)
+    }
 
     // Force encoding/locale as early as possible in this JVM
     System.setProperty("file.encoding", "UTF-8")
@@ -133,26 +143,9 @@ object Main {
     launcher.setStandardOutput(out)
     launcher.setStandardInput(ByteArrayInputStream("NoOp".toByteArray(StandardCharsets.UTF_8)))
 
-    // Ensure JVM platform encoding and locale are initialized before Gradle starts
-    launcher.setJvmArguments(
-        "-Dfile.encoding=UTF-8",
-        "-Dsun.jnu.encoding=UTF-8",
-        "-Duser.language=en",
-        "-Duser.country=US",
-        "-Dsun.stdout.encoding=UTF-8",
-        "-Dsun.stderr.encoding=UTF-8",
-        "-Dnative.encoding=UTF-8",
-        "-Dorg.gradle.daemon.idletimeout=10800000",  // 3 hours in milliseconds
-        
-    )
-
-    // Also enforce via environment for any forked JVM
-    val env: MutableMap<String, String> = HashMap()
-    env["JAVA_TOOL_OPTIONS"] =
-        "-Dfile.encoding=UTF-8 -Dsun.jnu.encoding=UTF-8 -Duser.language=en -Duser.country=US"
-    env["GRADLE_OPTS"] = "-Dfile.encoding=UTF-8 -Dsun.jnu.encoding=UTF-8"
-    env["LANG"] = "en_US.UTF-8"
-    env["LC_ALL"] = "en_US.UTF-8"
+    val env = buildDaemonEnvironment()
+    val jvmArgs = buildDaemonJvmArguments(activeProjectDir, env)
+    launcher.setJvmArguments(*jvmArgs.toTypedArray())
 
     // Inject proxy if server started one and exposed its port
     var proxyPort: String? = System.getenv("ANDROIDIDE_PROXY_PORT")
@@ -177,14 +170,6 @@ object Main {
     }
     launcher.setEnvironmentVariables(env)
 
-    // launcher.addArguments("--no-daemon")
-    // launcher.setJvmArguments(
-    //    "-Xmx4g",
-    //    "-XX:+UseG1GC",
-    //    "-Dfile.encoding=UTF-8",
-    //    "-Dkotlin.daemon.jvm.options=-Xmx2g"
-    // );
-
     launcher.addProgressListener(ForwardingProgressListener(), progressUpdateTypes())
 
     client?.let { c ->
@@ -197,6 +182,145 @@ object Main {
         LOG.error("Unable to get build arguments from tooling client", e)
       }
     }
+  }
+
+  private fun buildDaemonEnvironment(): MutableMap<String, String> {
+    // Preserve Termux/IDE env (ANDROID_HOME, GRADLE_USER_HOME, HOME, TMPDIR, PATH, JAVA_HOME)
+    val env: MutableMap<String, String> = HashMap<String, String>(System.getenv())
+
+    val home = env["HOME"]?.takeIf { it.isNotBlank() }
+    if (home != null && env["GRADLE_USER_HOME"].isNullOrBlank()) {
+      env["GRADLE_USER_HOME"] = File(home, ".gradle").absolutePath
+    }
+
+    val androidHome = env["ANDROID_HOME"]?.takeIf { it.isNotBlank() }
+    val androidSdkRoot = env["ANDROID_SDK_ROOT"]?.takeIf { it.isNotBlank() }
+    if (androidHome != null && androidSdkRoot == null) {
+      env["ANDROID_SDK_ROOT"] = androidHome
+    } else if (androidSdkRoot != null && androidHome == null) {
+      env["ANDROID_HOME"] = androidSdkRoot
+    }
+
+    env["JAVA_TOOL_OPTIONS"] =
+        mergeJvmOptString(
+            env["JAVA_TOOL_OPTIONS"],
+            listOf(
+                "-Dfile.encoding=UTF-8",
+                "-Dsun.jnu.encoding=UTF-8",
+                "-Duser.language=en",
+                "-Duser.country=US",
+            ),
+        )
+    env["GRADLE_OPTS"] =
+        mergeJvmOptString(
+            env["GRADLE_OPTS"],
+            listOf("-Dfile.encoding=UTF-8", "-Dsun.jnu.encoding=UTF-8"),
+        )
+    env["LANG"] = env["LANG"]?.takeIf { it.isNotBlank() } ?: "en_US.UTF-8"
+    env["LC_ALL"] = env["LC_ALL"]?.takeIf { it.isNotBlank() } ?: "en_US.UTF-8"
+    return env
+  }
+
+  private fun buildDaemonJvmArguments(projectDir: File?, env: Map<String, String>): List<String> {
+    // setJvmArguments overrides gradle.properties, so merge org.gradle.jvmargs explicitly
+    val args = ArrayList<String>()
+    val configured = readConfiguredGradleJvmArgs(projectDir, env)
+    if (!configured.isNullOrBlank()) {
+      args.addAll(splitJvmArgs(configured))
+    }
+
+    val required =
+        mutableListOf(
+            "-Dfile.encoding=UTF-8",
+            "-Dsun.jnu.encoding=UTF-8",
+            "-Duser.language=en",
+            "-Duser.country=US",
+            "-Dsun.stdout.encoding=UTF-8",
+            "-Dsun.stderr.encoding=UTF-8",
+            "-Dnative.encoding=UTF-8",
+            "-Dorg.gradle.daemon.idletimeout=10800000",
+        )
+    env["HOME"]?.takeIf { it.isNotBlank() }?.let { required.add("-Duser.home=$it") }
+    env["TMPDIR"]?.takeIf { it.isNotBlank() }?.let { required.add("-Djava.io.tmpdir=$it") }
+
+    appendMissingJvmArgs(args, args, required)
+    return args
+  }
+
+  private fun readConfiguredGradleJvmArgs(projectDir: File?, env: Map<String, String>): String? {
+    val candidates = ArrayList<File>(2)
+    if (projectDir != null) {
+      candidates.add(File(projectDir, "gradle.properties"))
+    }
+    val gradleUserHome =
+        env["GRADLE_USER_HOME"]?.takeIf { it.isNotBlank() }
+            ?: env["HOME"]?.takeIf { it.isNotBlank() }?.let { File(it, ".gradle").absolutePath }
+    if (gradleUserHome != null) {
+      candidates.add(File(gradleUserHome, "gradle.properties"))
+    }
+    for (file in candidates) {
+      if (!file.isFile) continue
+      try {
+        val props = Properties()
+        file.inputStream().use { props.load(it) }
+        val jvmArgs = props.getProperty("org.gradle.jvmargs")?.trim()
+        if (!jvmArgs.isNullOrEmpty()) {
+          return jvmArgs
+        }
+      } catch (_: Throwable) {}
+    }
+    return null
+  }
+
+  private fun mergeJvmOptString(existing: String?, required: List<String>): String {
+    val trimmed = existing?.trim().orEmpty()
+    val parsed: List<String> = if (trimmed.isEmpty()) emptyList() else splitJvmArgs(trimmed)
+    val missing = ArrayList<String>()
+    appendMissingJvmArgs(missing, parsed, required)
+    if (trimmed.isEmpty()) return missing.joinToString(" ")
+    if (missing.isEmpty()) return trimmed
+    return "$trimmed ${missing.joinToString(" ")}"
+  }
+
+  private fun appendMissingJvmArgs(
+      target: MutableList<String>,
+      existing: List<String>,
+      required: List<String>,
+  ) {
+    for (arg in required) {
+      val keyPrefix =
+          if (arg.startsWith("-D") && arg.contains('=')) arg.substringBefore('=') + "=" else null
+      val alreadyPresent =
+          existing.any { it == arg || (keyPrefix != null && it.startsWith(keyPrefix)) }
+      if (!alreadyPresent) {
+        target.add(arg)
+      }
+    }
+  }
+
+  private fun splitJvmArgs(raw: String): MutableList<String> {
+    val result = ArrayList<String>()
+    val current = StringBuilder()
+    var quoteChar: Char? = null
+    for (ch in raw) {
+      when {
+        quoteChar != null -> {
+          if (ch == quoteChar) quoteChar = null else current.append(ch)
+        }
+        ch == '"' || ch == '\'' -> quoteChar = ch
+        ch.isWhitespace() -> {
+          if (current.isNotEmpty()) {
+            result.add(current.toString())
+            current.setLength(0)
+          }
+        }
+        else -> current.append(ch)
+      }
+    }
+    if (current.isNotEmpty()) {
+      result.add(current.toString())
+    }
+    return result
   }
 
   fun progressUpdateTypes(): Set<OperationType> {

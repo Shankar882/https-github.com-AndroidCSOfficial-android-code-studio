@@ -21,11 +21,7 @@
     <!-- Background color using Material theme attribute -->
     <solid android:color="?attr/colorOnPrimary" />
     
-    <!-- Bottom corners rounded (40dp radius) -->
-    <corners
-        android:topLeftRadius="0dp"
-        android:topRightRadius="0dp"
-        android:bottomLeftRadius="40dp"
-        android:bottomRightRadius="40dp" />
+    <!-- Rounded pill corners so banner sits cleanly below toolbar -->
+    <corners android:radius="20dp" />
         
 </shape>

@@ -18,8 +18,10 @@ package com.tom.rv2ide.utils;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
+import android.system.Os;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 import com.blankj.utilcode.util.FileUtils;
 
@@ -27,13 +29,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 @SuppressLint("SdCardPath")
 public final class Environment {
 
-    public static final String PROJECTS_FOLDER = "AndroidIDEProjects";
+    public static final String PROJECTS_FOLDER = "ACSProjects";
+    public static final String LEGACY_PROJECTS_FOLDER = "AndroidIDEProjects";
     private static final Logger LOG = LoggerFactory.getLogger(Environment.class);
     public static File ROOT;
     public static File PREFIX;
@@ -48,6 +54,7 @@ public final class Environment {
     public static File LIB_DIR;
     public static File AT_ACSHOME_PROJECTS;
     public static File PROJECTS_DIR;
+    public static File LEGACY_PROJECTS_DIR;
     public static File REALM_DB_DIR;
 
     /** Used by Java LSP until the project is initialized. */
@@ -79,8 +86,9 @@ public final class Environment {
         TMP_DIR = mkdirIfNotExits(new File(PREFIX, "tmp"));
         BIN_DIR = mkdirIfNotExits(new File(PREFIX, "bin"));
         LIB_DIR = mkdirIfNotExits(new File(PREFIX, "lib"));
-        PROJECTS_DIR = mkdirIfNotExits(new File(FileUtil.getExternalStorageDir(), PROJECTS_FOLDER));
-        AT_ACSHOME_PROJECTS = mkdirIfNotExits(new File(HOME, "ACSProjects"));
+        AT_ACSHOME_PROJECTS = mkdirIfNotExits(new File(HOME, PROJECTS_FOLDER));
+        PROJECTS_DIR = AT_ACSHOME_PROJECTS;
+        LEGACY_PROJECTS_DIR = new File(FileUtil.getExternalStorageDir(), LEGACY_PROJECTS_FOLDER);
         ANDROID_JAR = mkdirIfNotExits(new File(ANDROIDIDE_HOME, "android.jar"));
         TOOLING_API_JAR = new File(mkdirIfNotExits(new File(ANDROIDIDE_HOME, "tooling-api")),
         "tooling-api-all.jar");
@@ -167,6 +175,120 @@ public final class Environment {
 
     public static File getProjectCacheDir(File projectDir) {
         return new File(projectDir, ".acside");
+    }
+
+    /**
+     * Best-effort symlink inside shared storage pointing to a private-storage project.
+     * Android FUSE/sdcardfs mounts usually reject symlinks with EPERM/EOPNOTSUPP, so
+     * failures are safely ignored while keeping SAF and IDE discovery working.
+     */
+    public static void trySymlinkToLegacyProjects(@NonNull File projectDir) {
+        if (LEGACY_PROJECTS_DIR == null || !projectDir.exists()) {
+            return;
+        }
+        try {
+            if (!LEGACY_PROJECTS_DIR.exists() && !LEGACY_PROJECTS_DIR.mkdirs()) {
+                return;
+            }
+            File link = new File(LEGACY_PROJECTS_DIR, projectDir.getName());
+            if (!link.exists()) {
+                Os.symlink(projectDir.getAbsolutePath(), link.getAbsolutePath());
+            }
+        } catch (Throwable err) {
+            LOG.debug("Skipping shared storage symlink for {} ({})",
+                    projectDir.getName(), err.getMessage());
+        }
+    }
+
+    public static boolean isLegacyProjectsPath(@Nullable String path) {
+        if (path == null || path.trim().isEmpty() || LEGACY_PROJECTS_DIR == null) {
+            return false;
+        }
+        try {
+            return new File(path).getCanonicalPath().equals(LEGACY_PROJECTS_DIR.getCanonicalPath());
+        } catch (Exception e) {
+            return new File(path).getAbsolutePath().equals(LEGACY_PROJECTS_DIR.getAbsolutePath());
+        }
+    }
+
+    @NonNull
+    public static List<String> getInstalledNdkVersions() {
+        if (ANDROID_HOME == null) {
+            return Collections.emptyList();
+        }
+        File ndkRoot = new File(ANDROID_HOME, "ndk");
+        File[] entries = ndkRoot.listFiles();
+        if (entries == null || entries.length == 0) {
+            return Collections.emptyList();
+        }
+        List<String> versions = new ArrayList<>();
+        for (File dir : entries) {
+            if (dir.isDirectory() && isValidNdkDir(dir)) {
+                versions.add(dir.getName());
+            }
+        }
+        Collections.sort(versions, Environment::compareNumericVersionsDescending);
+        return versions;
+    }
+
+    public static boolean isNdkInstalled() {
+        return !getInstalledNdkVersions().isEmpty();
+    }
+
+    @Nullable
+    public static String getHighestInstalledNdkVersion() {
+        List<String> versions = getInstalledNdkVersions();
+        return versions.isEmpty() ? null : versions.get(0);
+    }
+
+    @NonNull
+    public static String expandHomePath(@Nullable String path) {
+        if (path == null) {
+            return "";
+        }
+        String trimmed = path.trim();
+        if (HOME == null) {
+            return trimmed;
+        }
+        if ("~".equals(trimmed)) {
+            return HOME.getAbsolutePath();
+        }
+        if (trimmed.startsWith("~/")) {
+            return new File(HOME, trimmed.substring(2)).getAbsolutePath();
+        }
+        return trimmed;
+    }
+
+    private static boolean isValidNdkDir(@NonNull File ndkDir) {
+        return new File(ndkDir, "ndk-build").exists()
+                || new File(ndkDir, "source.properties").exists()
+                || new File(ndkDir, "toolchains/llvm/prebuilt").isDirectory();
+    }
+
+    private static int compareNumericVersionsDescending(String a, String b) {
+        String[] partsA = a.split("\\.");
+        String[] partsB = b.split("\\.");
+        int len = Math.max(partsA.length, partsB.length);
+        for (int i = 0; i < len; i++) {
+            String pa = i < partsA.length ? partsA[i] : "0";
+            String pb = i < partsB.length ? partsB[i] : "0";
+            Integer na = parseIntOrNull(pa);
+            Integer nb = parseIntOrNull(pb);
+            int cmp = (na != null && nb != null) ? Integer.compare(nb, na) : pb.compareTo(pa);
+            if (cmp != 0) {
+                return cmp;
+            }
+        }
+        return 0;
+    }
+
+    @Nullable
+    private static Integer parseIntOrNull(String value) {
+        try {
+            return Integer.valueOf(value);
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     @NonNull
